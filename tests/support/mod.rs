@@ -1,0 +1,273 @@
+//! An Adroit Server faked in process: a link endpoint built on
+//! `adroit_link::Server` whose `control` streams speak the work host's
+//! conversation, answering each command as the script says.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use adroit_link::{Connection, Identity, Origin, PeerFile, Server};
+use adroit_protocol::{
+    Answer, Ask, CHANGE_NEEDS_AN_ID, Event, Hello, MutationState, RemoteEndpoint, Request, SPOKEN,
+    decode, encode,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+/// How the fake work host answers.
+#[derive(Clone)]
+pub struct Script {
+    /// Whether its hello says what a change is kept by, so changes are asked
+    /// of it by an ID.
+    pub stamps: bool,
+    /// Whether it refuses every command asked without an ID, as a host of an
+    /// earlier build refused a paired client's reads.
+    pub refuse_plain: bool,
+    /// Whether it hangs up once asked, before it answers.
+    pub hang_up: bool,
+    /// What a command run as `adroit <args>` in `cwd` with `input` writes.
+    pub answer: fn(&[String], &Path, Option<&str>) -> Answer,
+}
+
+impl Default for Script {
+    fn default() -> Self {
+        Self {
+            stamps: false,
+            refuse_plain: false,
+            hang_up: false,
+            answer: echo,
+        }
+    }
+}
+
+/// A command that writes its words, and exits 0.
+pub fn echo(args: &[String], _: &Path, _: Option<&str>) -> Answer {
+    Answer::Ran {
+        stdout: args.join(" "),
+        stderr: String::new(),
+        code: 0,
+    }
+}
+
+pub struct FakeHost {
+    script: Script,
+    asked: Mutex<Vec<Ask>>,
+}
+
+impl FakeHost {
+    pub fn new(script: Script) -> Arc<Self> {
+        Arc::new(Self {
+            script,
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Every ask the host was asked, in order.
+    pub fn asked(&self) -> Vec<Ask> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// The command lines run, with their folder and input, whether asked
+    /// plainly or by an ID.
+    pub fn ran(&self) -> Vec<(Vec<String>, PathBuf, Option<String>)> {
+        self.asked()
+            .into_iter()
+            .filter_map(|ask| match ask {
+                Ask::Run { args, cwd, input } => Some((args, cwd, input)),
+                Ask::Apply { request, .. } => match *request {
+                    Request::Ask { ask, .. } => match *ask {
+                        Ask::Run { args, cwd, input } => Some((args, cwd, input)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn hello(&self) -> Hello {
+        let endpoint = |generation: &str| RemoteEndpoint {
+            instance: "fake".into(),
+            generation: generation.into(),
+            pid: 1,
+            socket: "/fake.sock".into(),
+            build: "fake".into(),
+            protocols: vec![2],
+        };
+        Hello {
+            speaks: SPOKEN.to_vec(),
+            build: "fake".into(),
+            endpoint: self.script.stamps.then(|| endpoint("work-1")),
+            terminal: self.script.stamps.then(|| endpoint("terminal-1")),
+            mutation_epoch: self.script.stamps.then_some(7),
+        }
+    }
+
+    fn answer(&self, ask: Ask) -> Option<Answer> {
+        self.asked.lock().unwrap().push(ask.clone());
+        if self.script.hang_up {
+            return None;
+        }
+        let run = |ask: &Ask| match ask {
+            Ask::Run { args, cwd, input } => (self.script.answer)(args, cwd, input.as_deref()),
+            other => Answer::Failed {
+                text: format!("the fake runs no {other:?}"),
+            },
+        };
+        Some(match &ask {
+            Ask::Run { .. } if self.script.refuse_plain => Answer::Failed {
+                text: CHANGE_NEEDS_AN_ID.into(),
+            },
+            Ask::Apply { request, .. } => match &**request {
+                Request::Ask { ask, .. } => Answer::Mutation {
+                    status: MutationState::Result {
+                        answer: Box::new(run(ask)),
+                    },
+                },
+                _ => Answer::Failed {
+                    text: "the fake applies only asks".into(),
+                },
+            },
+            ask => run(ask),
+        })
+    }
+
+    /// Serves one `control` stream as the work host does.
+    async fn serve_control(self: Arc<Self>, stream: adroit_link::Stream) {
+        let (read, mut write) = tokio::io::split(adroit_link::pipe(stream));
+        if write
+            .write_all(encode(&self.hello()).as_bytes())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let reply = match decode::<Request>(&line) {
+                Ok(Request::Hello { .. }) => Event::Welcome { version: SPOKEN[0] },
+                Ok(Request::Ask { asked, ask }) => match self.answer(*ask) {
+                    Some(answer) => Event::Answer { asked, answer },
+                    None => return,
+                },
+                _ => continue,
+            };
+            if write.write_all(encode(&reply).as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Serves every stream a link opens, until it closes.
+    pub async fn serve(self: Arc<Self>, mut connection: Connection) {
+        while let Some(stream) = connection.accept().await {
+            match stream.name() {
+                "control" => {
+                    tokio::spawn(self.clone().serve_control(stream));
+                }
+                _ => stream.reset("unknown stream"),
+            }
+        }
+    }
+}
+
+/// A link to `host` through a pipe in this process, as a client the server
+/// knows.
+pub async fn linked(host: Arc<FakeHost>) -> Connection {
+    let dir = tempfile::tempdir().unwrap();
+    let peers = Arc::new(PeerFile::open(dir.path().join("peers.json")).unwrap());
+    let server = Server::new(Identity::generate(), peers);
+    let fingerprint = server.identity().fingerprint();
+    let client = Identity::generate();
+    let (near, far) = tokio::io::duplex(1 << 20);
+    let (server_read, server_write) = adroit_link::byte_stream(far);
+    tokio::spawn(async move {
+        let _dir = dir;
+        if let Ok(adroit_link::Accepted::Link(connection)) = server
+            .accept(server_read, server_write, Origin::SameUser)
+            .await
+        {
+            host.serve(connection).await;
+        }
+    });
+    let (read, write) = adroit_link::byte_stream(near);
+    adroit_link::connect(read, write, &client, fingerprint)
+        .await
+        .unwrap()
+}
+
+/// A server whose clients are linked over sockets, its state in a folder of
+/// its own.
+pub struct Served {
+    pub server: Arc<Server>,
+    pub peers: Arc<PeerFile>,
+    _state: tempfile::TempDir,
+}
+
+impl Served {
+    fn new() -> Self {
+        let state = tempfile::tempdir().unwrap();
+        let peers = Arc::new(PeerFile::open(state.path().join("peers.json")).unwrap());
+        let server = Arc::new(Server::new(Identity::generate(), peers.clone()));
+        Self {
+            server,
+            peers,
+            _state: state,
+        }
+    }
+
+    /// Lets the client `identity` in, as pairing it would.
+    pub fn knows(&self, identity: &Identity) {
+        use adroit_link::Peers;
+        self.peers.enroll(identity.fingerprint(), "test").unwrap();
+    }
+}
+
+/// `host` served as this machine's server whose state folder is `dir`: its
+/// key left in `server.json`, and links taken on `link.sock`.
+#[cfg(unix)]
+pub async fn serve_local(host: Arc<FakeHost>, dir: &Path) -> Served {
+    let served = Served::new();
+    std::fs::create_dir_all(dir).unwrap();
+    adroit_link::local::publish(dir, served.server.identity()).unwrap();
+    let listener =
+        tokio::net::UnixListener::bind(dir.join(adroit_link::local::SOCKET_FILE)).unwrap();
+    let server = served.server.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let origin = adroit_link::local::origin_of(&stream).unwrap_or(Origin::Elsewhere);
+            let (server, host) = (server.clone(), host.clone());
+            tokio::spawn(async move {
+                let (read, write) = adroit_link::byte_stream(stream);
+                if let Ok(adroit_link::Accepted::Link(connection)) =
+                    server.accept(read, write, origin).await
+                {
+                    host.serve(connection).await;
+                }
+            });
+        }
+    });
+    served
+}
+
+/// `host` served over TCP to paired clients, and the address it listens on.
+pub async fn serve_remote(host: Arc<FakeHost>) -> (Served, String) {
+    let served = Served::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = served.server.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (server, host) = (server.clone(), host.clone());
+            tokio::spawn(async move {
+                let (read, write) = adroit_link::byte_stream(stream);
+                if let Ok(adroit_link::Accepted::Link(connection)) =
+                    server.accept(read, write, Origin::Elsewhere).await
+                {
+                    host.serve(connection).await;
+                }
+            });
+        }
+    });
+    (served, address)
+}

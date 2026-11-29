@@ -8,8 +8,29 @@ license = "MIT"
 repository = "https://github.com/adroit-app/adroit-cli-client"
 publish = false
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "adroit"
 path = "src/main.rs"
 
 [dependencies]
+# The contract every Adroit server and client speaks, pinned while it is
+# iterated on.
+adroit-link = { git = "https://github.com/adroit-app/adroit-link", rev = "fa55f6decdd8898dabb874268e7373055c18958a" }
+adroit-model = { git = "https://github.com/adroit-app/adroit-link", rev = "fa55f6decdd8898dabb874268e7373055c18958a" }
+adroit-protocol = { git = "https://github.com/adroit-app/adroit-link", rev = "fa55f6decdd8898dabb874268e7373055c18958a" }
+getrandom = "0.4.3"
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt", "macros", "net", "io-util", "time"] }
+toml = "1.2.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
