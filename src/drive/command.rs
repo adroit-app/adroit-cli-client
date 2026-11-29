@@ -83,6 +83,7 @@ fn done(asked: Asked, target: &Target) -> Result<String, Unanswered> {
                         model,
                         resume,
                         name,
+                        permission_mode: None,
                     })
                     .await
                 }
