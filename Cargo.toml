@@ -1,0 +1,15 @@
+[package]
+name = "adroit-cli-client"
+description = "Adroit CLI: every command a person or a session types, as a client of an Adroit Server over Adroit Link"
+# A placeholder: the tag is the only record of the version.
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/adroit-app/adroit-cli-client"
+publish = false
+
+[[bin]]
+name = "adroit"
+path = "src/main.rs"
+
+[dependencies]
