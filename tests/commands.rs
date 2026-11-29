@@ -501,3 +501,33 @@ async fn the_sessions_driven_are_listed_and_one_is_named_at_its_start() {
         "{request:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_asks_for_the_agent_s_own_permission_mode() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+    let out = run(
+        home.adroit(&[
+            "drive",
+            "start",
+            "--agent",
+            "claude",
+            "--dir",
+            ".",
+            "--permission-mode",
+            "acceptEdits",
+        ]),
+        "",
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let (_, request) = host.driven().remove(0);
+    assert!(
+        matches!(
+            &request,
+            SessionRequest::Start { permission_mode: Some(mode), .. } if mode == "acceptEdits"
+        ),
+        "{request:?}"
+    );
+}

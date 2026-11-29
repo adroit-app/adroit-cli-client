@@ -69,6 +69,7 @@ fn done(asked: Asked, target: &Target) -> Result<String, Unanswered> {
             model,
             resume,
             name,
+            permission_mode,
         } => {
             let dir = folder(&dir, target.local())?;
             let session = session.unwrap_or_else(new_session);
@@ -83,7 +84,7 @@ fn done(asked: Asked, target: &Target) -> Result<String, Unanswered> {
                         model,
                         resume,
                         name,
-                        permission_mode: None,
+                        permission_mode,
                     })
                     .await
                 }

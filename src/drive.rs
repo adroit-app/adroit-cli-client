@@ -16,7 +16,7 @@ use crate::work::{Unanswered, random_id};
 
 pub mod command;
 
-pub const USAGE: &str = "usage: adroit [--env <name>] drive start --agent codex|claude|pi|opencode --dir <dir> [--model <model>] [--resume <conversation>] [--name <name>] [--id <id>]
+pub const USAGE: &str = "usage: adroit [--env <name>] drive start --agent codex|claude|pi|opencode --dir <dir> [--model <model>] [--resume <conversation>] [--name <name>] [--permission-mode <mode>] [--id <id>]
        adroit [--env <name>] drive list [--json]
        adroit [--env <name>] drive send <id> [--steer|--follow-up] [-- <prompt>…]
        adroit [--env <name>] drive interrupt <id>
@@ -38,6 +38,7 @@ pub enum Asked {
         model: Option<String>,
         resume: Option<String>,
         name: Option<String>,
+        permission_mode: Option<String>,
     },
     /// Every session the server drives.
     List {
@@ -172,7 +173,7 @@ pub fn parse(args: &[String]) -> Result<Asked, String> {
 
 fn start(mut rest: &[&str]) -> Result<Asked, String> {
     let (mut session, mut agent, mut dir) = (None, None, None);
-    let (mut model, mut resume, mut name) = (None, None, None);
+    let (mut model, mut resume, mut name, mut permission_mode) = (None, None, None, None);
     while let [flag, value, more @ ..] = rest {
         let slot = match *flag {
             "--id" => &mut session,
@@ -181,6 +182,7 @@ fn start(mut rest: &[&str]) -> Result<Asked, String> {
             "--model" => &mut model,
             "--resume" => &mut resume,
             "--name" => &mut name,
+            "--permission-mode" => &mut permission_mode,
             _ => return Err(USAGE.into()),
         };
         if slot.replace(value.to_string()).is_some() {
@@ -205,6 +207,7 @@ fn start(mut rest: &[&str]) -> Result<Asked, String> {
         model,
         resume,
         name,
+        permission_mode,
     })
 }
 
@@ -591,6 +594,27 @@ mod tests {
                 model: Some("gpt-5.5".into()),
                 resume: None,
                 name: Some("api".into()),
+                permission_mode: None,
+            })
+        );
+        assert_eq!(
+            parse(&args(&[
+                "start",
+                "--agent",
+                "claude",
+                "--dir",
+                "/w",
+                "--permission-mode",
+                "acceptEdits"
+            ])),
+            Ok(Asked::Start {
+                session: None,
+                agent: Agent::Claude,
+                dir: "/w".into(),
+                model: None,
+                resume: None,
+                name: None,
+                permission_mode: Some("acceptEdits".into()),
             })
         );
         assert!(parse(&args(&["start", "--dir", "/w"])).is_err());
