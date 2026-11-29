@@ -22,7 +22,7 @@ dependencies = [
 [[package]]
 name = "adroit-link"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=fa55f6decdd8898dabb874268e7373055c18958a#fa55f6decdd8898dabb874268e7373055c18958a"
+source = "git+https://github.com/adroit-app/adroit-link?rev=dfa90d010e277b28b283b6a053dc9131ff98dd90#dfa90d010e277b28b283b6a053dc9131ff98dd90"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -45,7 +45,7 @@ dependencies = [
 [[package]]
 name = "adroit-model"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=fa55f6decdd8898dabb874268e7373055c18958a#fa55f6decdd8898dabb874268e7373055c18958a"
+source = "git+https://github.com/adroit-app/adroit-link?rev=dfa90d010e277b28b283b6a053dc9131ff98dd90#dfa90d010e277b28b283b6a053dc9131ff98dd90"
 dependencies = [
  "schemars",
  "serde",
@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "adroit-protocol"
 version = "0.0.0"
-source = "git+https://github.com/adroit-app/adroit-link?rev=fa55f6decdd8898dabb874268e7373055c18958a#fa55f6decdd8898dabb874268e7373055c18958a"
+source = "git+https://github.com/adroit-app/adroit-link?rev=dfa90d010e277b28b283b6a053dc9131ff98dd90#dfa90d010e277b28b283b6a053dc9131ff98dd90"
 dependencies = [
  "adroit-model",
  "schemars",
