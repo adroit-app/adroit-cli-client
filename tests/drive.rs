@@ -1,0 +1,101 @@
+//! A session driven through its agent's protocol on its `session/<id>`
+//! stream.
+
+mod support;
+
+use adroit_cli_client::drive::{follow, request};
+use adroit_cli_client::work::Unanswered;
+use adroit_protocol::{Reply, SessionReply, SessionRequest};
+use support::{FakeHost, Script, linked};
+
+#[tokio::test]
+async fn a_request_is_asked_on_the_session_s_own_stream_and_answered_by_its_id() {
+    let host = FakeHost::new(Script::default());
+    let link = linked(host.clone()).await;
+    let reply = request(&link, "s1", |id| SessionRequest::Answer {
+        id,
+        ask: "a1".into(),
+        reply: Reply::Chosen { indices: vec![1] },
+    })
+    .await
+    .unwrap();
+    let driven = host.driven();
+    assert_eq!(driven.len(), 1);
+    let (session, SessionRequest::Answer { id, ask, .. }) = &driven[0] else {
+        panic!("driven {driven:?}");
+    };
+    assert_eq!((session.as_str(), ask.as_str()), ("s1", "a1"));
+    assert_eq!(reply, SessionReply::Done { id: id.clone() });
+}
+
+#[tokio::test]
+async fn each_request_goes_under_an_id_of_its_own() {
+    let host = FakeHost::new(Script::default());
+    let link = linked(host.clone()).await;
+    for _ in 0..2 {
+        request(&link, "s1", |id| SessionRequest::Interrupt { id })
+            .await
+            .unwrap();
+    }
+    let ids: Vec<_> = host
+        .driven()
+        .into_iter()
+        .map(|(_, request)| match request {
+            SessionRequest::Interrupt { id } => id,
+            other => panic!("driven {other:?}"),
+        })
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[tokio::test]
+async fn what_the_session_refuses_fails() {
+    let link = linked(FakeHost::new(Script::default())).await;
+    let refused = request(&link, "s1", |id| SessionRequest::Answer {
+        id,
+        ask: "gone".into(),
+        reply: Reply::Allow { always: false },
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+        refused,
+        Unanswered::Failed("no ask is open by that id".into())
+    );
+}
+
+#[tokio::test]
+async fn a_request_whose_answer_is_lost_is_unknown_and_not_asked_again() {
+    let host = FakeHost::new(Script {
+        hang_up: true,
+        ..Script::default()
+    });
+    let link = linked(host.clone()).await;
+    let lost = request(&link, "s1", |id| SessionRequest::Prompt {
+        id,
+        text: "fix it".into(),
+        delivery: None,
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(lost, Unanswered::Unknown(_)), "{lost:?}");
+    assert_eq!(host.driven().len(), 1);
+}
+
+#[tokio::test]
+async fn a_session_s_events_are_followed_from_the_number_asked() {
+    let host = FakeHost::new(Script::default());
+    let link = linked(host.clone()).await;
+    let mut seqs = Vec::new();
+    follow(&link, "s1", 3, |reply| match reply {
+        SessionReply::Event(event) => seqs.push(event.seq),
+        other => panic!("told {other:?}"),
+    })
+    .await
+    .unwrap();
+    assert_eq!(seqs, vec![3, 4, 5, 6]);
+    assert_eq!(
+        host.driven(),
+        vec![("s1".to_string(), SessionRequest::Subscribe { from: 3 })]
+    );
+}

@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use adroit_link::{Connection, Identity, Origin, PeerFile, Server};
 use adroit_protocol::{
-    Answer, Ask, CHANGE_NEEDS_AN_ID, Event, Hello, MutationState, RemoteEndpoint, Request, SPOKEN,
-    decode, encode,
+    Answer, Ask, CHANGE_NEEDS_AN_ID, Content, Event, EventKind, Hello, MutationState, Question,
+    RemoteEndpoint, Request, Role, SPOKEN, SessionEvent, SessionReply, SessionRequest, decode,
+    encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -26,6 +27,8 @@ pub struct Script {
     pub hang_up: bool,
     /// What a command run as `adroit <args>` in `cwd` with `input` writes.
     pub answer: fn(&[String], &Path, Option<&str>) -> Answer,
+    /// The log every driven session holds.
+    pub log: fn() -> Vec<SessionEvent>,
 }
 
 impl Default for Script {
@@ -35,8 +38,57 @@ impl Default for Script {
             refuse_plain: false,
             hang_up: false,
             answer: echo,
+            log: a_turn,
         }
     }
+}
+
+/// A turn in which the agent asks which branch, and ends.
+pub fn a_turn() -> Vec<SessionEvent> {
+    let event = |seq, kind| SessionEvent { seq, at: 0, kind };
+    vec![
+        event(1, EventKind::TurnStarted { turn: "t1".into() }),
+        event(
+            2,
+            EventKind::MessageStarted {
+                message: "m1".into(),
+                role: Role::Assistant,
+            },
+        ),
+        event(
+            3,
+            EventKind::MessageDelta {
+                message: "m1".into(),
+                content: Content::Text {
+                    text: "Reading the tests.".into(),
+                },
+            },
+        ),
+        event(
+            4,
+            EventKind::MessageEnded {
+                message: "m1".into(),
+            },
+        ),
+        event(
+            5,
+            EventKind::Asked {
+                ask: "a1".into(),
+                question: Question::Choice {
+                    prompt: "Which branch?".into(),
+                    options: vec!["main".into(), "dev".into()],
+                    multiple: false,
+                },
+            },
+        ),
+        event(
+            6,
+            EventKind::TurnEnded {
+                turn: "t1".into(),
+                usage: None,
+            },
+        ),
+    ]
 }
 
 /// A command that writes its words, and exits 0.
@@ -51,6 +103,7 @@ pub fn echo(args: &[String], _: &Path, _: Option<&str>) -> Answer {
 pub struct FakeHost {
     script: Script,
     asked: Mutex<Vec<Ask>>,
+    driven: Mutex<Vec<(String, SessionRequest)>>,
 }
 
 impl FakeHost {
@@ -58,6 +111,7 @@ impl FakeHost {
         Arc::new(Self {
             script,
             asked: Mutex::new(Vec::new()),
+            driven: Mutex::new(Vec::new()),
         })
     }
 
@@ -158,12 +212,79 @@ impl FakeHost {
         }
     }
 
+    /// Every request asked on a session's stream, with the session's id.
+    pub fn driven(&self) -> Vec<(String, SessionRequest)> {
+        self.driven.lock().unwrap().clone()
+    }
+
+    /// Serves the session `session`'s stream as the server does: a request
+    /// is done, a TUI is opened by `claude --resume`, and a subscription is
+    /// sent the script's log from where it asks and then ended.
+    async fn serve_session(self: Arc<Self>, mut stream: adroit_link::Stream, session: String) {
+        while let Ok(Some(message)) = stream.recv().await {
+            let request: SessionRequest = serde_json::from_slice(&message).unwrap();
+            self.driven
+                .lock()
+                .unwrap()
+                .push((session.clone(), request.clone()));
+            if self.script.hang_up {
+                return;
+            }
+            let replies = match request {
+                SessionRequest::Subscribe { from } => {
+                    let mut replies: Vec<_> = (self.script.log)()
+                        .into_iter()
+                        .filter(|event| event.seq >= from)
+                        .map(SessionReply::Event)
+                        .collect();
+                    if replies.is_empty() {
+                        replies.push(SessionReply::Truncated { first: 1 });
+                    }
+                    for reply in replies {
+                        let _ = stream.send(serde_json::to_vec(&reply).unwrap()).await;
+                    }
+                    stream.finish();
+                    return;
+                }
+                SessionRequest::Tui { id } => vec![SessionReply::Tui {
+                    id,
+                    dir: "/work".into(),
+                    command: vec!["claude".into(), "--resume".into(), "c-1".into()],
+                }],
+                SessionRequest::Answer { id, ask, .. } if ask == "gone" => {
+                    vec![SessionReply::Failed {
+                        id,
+                        error: "no ask is open by that id".into(),
+                    }]
+                }
+                SessionRequest::Start { id, .. }
+                | SessionRequest::Stop { id }
+                | SessionRequest::Prompt { id, .. }
+                | SessionRequest::Interrupt { id }
+                | SessionRequest::Answer { id, .. } => vec![
+                    // Another client's answer is told on every stream.
+                    SessionReply::Done {
+                        id: "someone-else".into(),
+                    },
+                    SessionReply::Done { id },
+                ],
+            };
+            for reply in replies {
+                let _ = stream.send(serde_json::to_vec(&reply).unwrap()).await;
+            }
+        }
+    }
+
     /// Serves every stream a link opens, until it closes.
     pub async fn serve(self: Arc<Self>, mut connection: Connection) {
         while let Some(stream) = connection.accept().await {
             match stream.name() {
                 "control" => {
                     tokio::spawn(self.clone().serve_control(stream));
+                }
+                name if name.starts_with("session/") => {
+                    let session = name["session/".len()..].to_string();
+                    tokio::spawn(self.clone().serve_session(stream, session));
                 }
                 _ => stream.reset("unknown stream"),
             }

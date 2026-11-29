@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use adroit_link::Identity;
-use adroit_protocol::Answer;
+use adroit_protocol::{Answer, Delivery, Reply, SessionRequest};
 use support::{FakeHost, Script, serve_local, serve_remote};
 
 /// This user's folders for one test: the client's configuration and state,
@@ -318,4 +318,149 @@ async fn a_terminal_started_in_a_session_opens_beside_it() {
     let out = run(command, "key").await;
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(host.ran().len(), 1, "a session cannot end another");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_started_in_a_folder_of_this_machine_and_its_id_said() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+    std::fs::create_dir_all(home.dir.path().join("api")).unwrap();
+
+    let out = run(
+        home.adroit(&[
+            "drive", "start", "--agent", "codex", "--dir", "api", "--model", "gpt-5.5",
+        ]),
+        "",
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let (session, request) = host.driven().remove(0);
+    assert_eq!(text(&out.stdout), session);
+    let SessionRequest::Start {
+        agent, dir, model, ..
+    } = request
+    else {
+        panic!("driven {request:?}");
+    };
+    assert_eq!(agent, "codex");
+    assert_eq!(
+        PathBuf::from(dir),
+        std::fs::canonicalize(home.dir.path().join("api")).unwrap()
+    );
+    assert_eq!(model.as_deref(), Some("gpt-5.5"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_machine_s_folder_is_named_in_full() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let (served, address) = serve_remote(host.clone()).await;
+    served.knows(&home.client());
+    let config = home.config().join("adroit/cli");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("environments.toml"),
+        format!(
+            "[environments.work]\naddress = \"{address}\"\nserver = \"{}\"\n",
+            served.server.identity().fingerprint()
+        ),
+    )
+    .unwrap();
+    let start = |dir| {
+        let mut args = vec!["--env", "work", "drive", "start", "--id", "s1"];
+        args.extend(["--agent", "pi", "--dir", dir]);
+        home.adroit(&args)
+    };
+
+    let out = run(start("api"), "").await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("full path"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(host.driven().is_empty());
+
+    let out = run(start("/srv/api"), "").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "s1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_or_an_answer_is_read_from_standard_input_when_not_given() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+
+    let out = run(
+        home.adroit(&["drive", "send", "s1", "--steer"]),
+        "and the docs\n",
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = run(
+        home.adroit(&["drive", "answer", "s1", "a3", "text"]),
+        "fix: it",
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = run(home.adroit(&["drive", "send", "s1"]), "").await;
+    assert_eq!(out.status.code(), Some(1));
+
+    let driven: Vec<_> = host
+        .driven()
+        .into_iter()
+        .map(|(_, request)| request)
+        .collect();
+    assert!(
+        matches!(&driven[0], SessionRequest::Prompt { text, delivery: Some(Delivery::Steer), .. } if text == "and the docs"),
+        "{driven:?}"
+    );
+    assert!(
+        matches!(&driven[1], SessionRequest::Answer { ask, reply: Reply::Text { text }, .. } if ask == "a3" && text == "fix: it"),
+        "{driven:?}"
+    );
+    assert_eq!(driven.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_s_events_are_told_line_by_line_or_as_json() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+
+    let out = run(home.adroit(&["drive", "events", "s1", "--from", "2"]), "").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "4\tagent: Reading the tests.\n5\tasks a1: Which branch? [0] main [1] dev\n6\tturn ended"
+    );
+
+    let out = run(home.adroit(&["drive", "events", "s1", "--json"]), "").await;
+    let lines: Vec<serde_json::Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 6);
+    assert_eq!(lines[0]["op"], "event");
+    assert_eq!(lines[0]["type"], "turn_started");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_that_opens_the_agent_s_tui_is_printed() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+
+    let out = run(home.adroit(&["drive", "tui", "s1"]), "").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "cd /work && claude --resume c-1");
+
+    let out = run(home.adroit(&["drive", "tui", "s1", "--json"]), "").await;
+    let told: serde_json::Value = serde_json::from_str(&text(&out.stdout)).unwrap();
+    assert_eq!(
+        told,
+        serde_json::json!({"dir": "/work", "command": ["claude", "--resume", "c-1"]})
+    );
 }

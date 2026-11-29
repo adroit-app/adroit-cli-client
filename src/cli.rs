@@ -4,7 +4,7 @@ use crate::delegation::Acting;
 use crate::env;
 use crate::work::{self, Ran, Unanswered};
 
-pub const USAGE: &str = "usage: adroit [--env <name>] session …\n       adroit [--env <name>] terminal …\n       adroit env list|pair|forget …\n       adroit --version";
+pub const USAGE: &str = "usage: adroit [--env <name>] session …\n       adroit [--env <name>] terminal …\n       adroit [--env <name>] drive …\n       adroit env list|pair|forget …\n       adroit --version";
 
 /// What `adroit` does, by its arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub enum Command {
     Version,
     Session(Vec<String>),
     Terminal(Vec<String>),
+    Drive(Vec<String>),
     Env(Vec<String>),
 }
 
@@ -35,6 +36,7 @@ pub fn parse(args: &[String]) -> Result<(Option<String>, Command), String> {
         Some((word, [])) if word == "--version" || word == "version" => Command::Version,
         Some((word, rest)) if word == "session" => Command::Session(rest.to_vec()),
         Some((word, rest)) if word == "terminal" => Command::Terminal(rest.to_vec()),
+        Some((word, rest)) if word == "drive" => Command::Drive(rest.to_vec()),
         Some((word, rest)) if word == "env" => Command::Env(rest.to_vec()),
         _ => return Err(USAGE.into()),
     };
@@ -70,15 +72,18 @@ impl Target {
             .flatten()
     }
 
-    /// `adroit <args>` as the server ran it, with `input` on its standard
-    /// input, in the folder this runs in.
-    pub fn ran(&self, args: Vec<String>, input: Option<String>) -> Result<Ran, Unanswered> {
+    /// What `work` comes to on a link to the chosen environment's server.
+    pub fn linked<T, F>(
+        &self,
+        work: impl FnOnce(adroit_link::Connection) -> F,
+    ) -> Result<T, Unanswered>
+    where
+        F: std::future::Future<Output = Result<T, Unanswered>>,
+    {
         let failed = Unanswered::Failed;
-        let cwd = std::env::current_dir().map_err(|e| failed(e.to_string()))?;
         let places = env::Places::of_user();
         let environment = env::chosen(self.environment.as_deref(), &places).map_err(failed)?;
         let identity = places.identity().map_err(failed)?;
-        let waits = crate::terminal::waits_for(&args).or_else(|| crate::session::waits_for(&args));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -87,8 +92,17 @@ impl Target {
             let link = env::connect(&environment, &identity)
                 .await
                 .map_err(failed)?;
-            work::ran(&link, args, cwd, input, waits, self.local()).await
+            work(link).await
         })
+    }
+
+    /// `adroit <args>` as the server ran it, with `input` on its standard
+    /// input, in the folder this runs in.
+    pub fn ran(&self, args: Vec<String>, input: Option<String>) -> Result<Ran, Unanswered> {
+        let cwd = std::env::current_dir().map_err(|e| Unanswered::Failed(e.to_string()))?;
+        let waits = crate::terminal::waits_for(&args).or_else(|| crate::session::waits_for(&args));
+        let scoped = self.local();
+        self.linked(|link| async move { work::ran(&link, args, cwd, input, waits, scoped).await })
     }
 
     /// [`Target::ran`], said as the command says it. Returns the process exit
@@ -129,6 +143,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         Command::Session(rest) => crate::session::cli(&rest, &Target { environment }),
         Command::Terminal(rest) => crate::terminal::cli(&rest, &Target { environment }),
+        Command::Drive(rest) => crate::drive::command::cli(&rest, &Target { environment }),
         Command::Env(rest) => env_cli(&rest),
     }
 }

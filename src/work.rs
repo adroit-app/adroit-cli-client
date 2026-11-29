@@ -162,16 +162,20 @@ fn stamp_of(hello: &adroit_protocol::Hello) -> Result<Option<MutationStamp>, Una
     else {
         return Ok(None);
     };
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|_| Unanswered::Failed("the system gave no random bytes".into()))?;
     Ok(Some(MutationStamp {
         instance: work.instance.clone(),
         work: work.generation.clone(),
         terminal: terminal.generation.clone(),
         epoch,
-        id: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        id: random_id().map_err(Unanswered::Failed)?,
     }))
+}
+
+/// 16 random bytes in hexadecimal: an ID no one else picks.
+pub fn random_id() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "the system gave no random bytes".to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// What the work host answers `ask`, numbered `asked`.
