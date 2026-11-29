@@ -83,19 +83,38 @@ async fn a_request_whose_answer_is_lost_is_unknown_and_not_asked_again() {
 }
 
 #[tokio::test]
-async fn a_session_s_events_are_followed_from_the_number_asked() {
+async fn what_a_session_has_logged_is_told_from_the_number_asked_up_to_where_it_caught_up() {
     let host = FakeHost::new(Script::default());
     let link = linked(host.clone()).await;
-    let mut seqs = Vec::new();
-    follow(&link, "s1", 3, |reply| match reply {
-        SessionReply::Event(event) => seqs.push(event.seq),
-        other => panic!("told {other:?}"),
-    })
-    .await
-    .unwrap();
+    let mut told = Vec::new();
+    follow(&link, "s1", 3, false, |reply| told.push(reply.clone()))
+        .await
+        .unwrap();
+    let seqs: Vec<_> = told
+        .iter()
+        .filter_map(|reply| match reply {
+            SessionReply::Event(event) => Some(event.seq),
+            _ => None,
+        })
+        .collect();
     assert_eq!(seqs, vec![3, 4, 5, 6]);
+    assert_eq!(told.last(), Some(&SessionReply::CaughtUp { last: 6 }));
     assert_eq!(
         host.driven(),
         vec![("s1".to_string(), SessionRequest::Subscribe { from: 3 })]
     );
+}
+
+#[tokio::test]
+async fn a_followed_session_is_told_each_event_as_it_happens_after_catching_up() {
+    let link = linked(FakeHost::new(Script::default())).await;
+    let mut seqs = Vec::new();
+    follow(&link, "s1", 6, true, |reply| {
+        if let SessionReply::Event(event) = reply {
+            seqs.push(event.seq);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(seqs, vec![6, 7]);
 }

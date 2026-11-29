@@ -153,11 +153,12 @@ fn done(asked: Asked, target: &Target) -> Result<String, Unanswered> {
         Asked::Events {
             session,
             from,
+            follow: keep,
             json,
         } => {
             let mut teller = Teller::default();
             target.linked(|link| async move {
-                follow(&link, &session, from, |reply| {
+                follow(&link, &session, from, keep, |reply| {
                     let line = match json {
                         true => serde_json::to_string(reply).ok(),
                         false => teller.tell(reply),

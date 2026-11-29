@@ -425,7 +425,7 @@ async fn a_prompt_or_an_answer_is_read_from_standard_input_when_not_given() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_session_s_events_are_told_line_by_line_or_as_json() {
+async fn what_a_session_logged_is_told_line_by_line_or_as_json_and_followed_when_asked() {
     let home = Home::new();
     let host = FakeHost::new(Script::default());
     let _served = serve_local(host.clone(), &home.server()).await;
@@ -442,9 +442,18 @@ async fn a_session_s_events_are_told_line_by_line_or_as_json() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines.len(), 6);
+    assert_eq!(lines.len(), 7);
     assert_eq!(lines[0]["op"], "event");
     assert_eq!(lines[0]["type"], "turn_started");
+    assert_eq!(lines[6], serde_json::json!({"op": "caught_up", "last": 6}));
+
+    let out = run(
+        home.adroit(&["drive", "events", "s1", "--from", "6", "--follow"]),
+        "",
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "6\tturn ended\n7\tturn started");
 }
 
 #[tokio::test(flavor = "multi_thread")]

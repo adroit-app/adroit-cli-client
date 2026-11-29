@@ -28,7 +28,7 @@ A session can also be driven through its agent's own protocol, event by event:
 ```sh
 id=$(adroit drive start --agent codex --dir ~/src/api --model gpt-5.5)
 adroit drive send "$id" -- "find why the login test is flaky"
-adroit drive events "$id" --from 1      # or --json, one event per line
+adroit drive events "$id" --from 1      # what it logged; --follow for what comes next, --json for one event per line
 adroit drive answer "$id" a1 choose 1   # allow [--always], deny, text …
 adroit drive interrupt "$id"
 adroit drive tui "$id"                  # the command that opens it in Codex's own TUI

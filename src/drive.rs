@@ -19,7 +19,7 @@ pub const USAGE: &str = "usage: adroit [--env <name>] drive start --agent codex|
        adroit [--env <name>] drive send <id> [--steer|--follow-up] [-- <prompt>…]
        adroit [--env <name>] drive interrupt <id>
        adroit [--env <name>] drive answer <id> <ask> allow [--always] | deny [--reason <text>] | choose <n>… | text [<text>…]
-       adroit [--env <name>] drive events <id> [--from <seq>] [--json]
+       adroit [--env <name>] drive events <id> [--from <seq>] [--follow] [--json]
        adroit [--env <name>] drive tui <id> [--json]
        adroit [--env <name>] drive stop <id>";
 
@@ -51,9 +51,12 @@ pub enum Asked {
         ask: String,
         reply: Option<Reply>,
     },
+    /// What the log holds from `from` on; with `follow`, then each event as
+    /// it happens.
     Events {
         session: String,
         from: u64,
+        follow: bool,
         json: bool,
     },
     Tui {
@@ -111,13 +114,17 @@ pub fn parse(args: &[String]) -> Result<Asked, String> {
             reply: reply_of(reply)?,
         },
         ["events", id, rest @ ..] => {
-            let (mut from, mut json) = (1, false);
+            let (mut from, mut follow, mut json) = (1, false, false);
             let mut rest = rest;
             loop {
                 rest = match rest {
                     [] => break,
                     ["--json", more @ ..] => {
                         json = true;
+                        more
+                    }
+                    ["--follow", more @ ..] => {
+                        follow = true;
                         more
                     }
                     ["--from", seq, more @ ..] => {
@@ -134,6 +141,7 @@ pub fn parse(args: &[String]) -> Result<Asked, String> {
             Asked::Events {
                 session: session(id)?,
                 from,
+                follow,
                 json,
             }
         }
@@ -296,12 +304,14 @@ pub async fn request(
     asked(&mut stream, make(id)).await
 }
 
-/// Each reply about the session's log from `from` on, the events as they
-/// happen, handed to `each` until the server ends the stream.
+/// Each reply about the session's log from `from` on handed to `each`, up to
+/// where the log has caught up; with `keep`, then each event as it happens,
+/// until the server ends the stream.
 pub async fn follow(
     link: &Link,
     session: &str,
     from: u64,
+    keep: bool,
     mut each: impl FnMut(&SessionReply),
 ) -> Result<(), Unanswered> {
     let mut stream = open(link, session)?;
@@ -309,10 +319,17 @@ pub async fn follow(
         .map_err(|e| Unanswered::Failed(e.to_string()))?;
     stream.send(subscribe).await.map_err(sent)?;
     while let Some(message) = stream.recv().await.map_err(sent)? {
-        if let Ok(reply @ (SessionReply::Event(_) | SessionReply::Truncated { .. })) =
-            serde_json::from_slice::<SessionReply>(&message)
-        {
-            each(&reply);
+        let reply = match serde_json::from_slice::<SessionReply>(&message) {
+            Ok(
+                reply @ (SessionReply::Event(_)
+                | SessionReply::Truncated { .. }
+                | SessionReply::CaughtUp { .. }),
+            ) => reply,
+            _ => continue,
+        };
+        each(&reply);
+        if !keep && matches!(reply, SessionReply::CaughtUp { .. }) {
+            break;
         }
     }
     Ok(())
@@ -559,6 +576,7 @@ mod tests {
             Ok(Asked::Events {
                 session: "s".into(),
                 from: 40,
+                follow: false,
                 json: true,
             })
         );

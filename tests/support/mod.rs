@@ -219,7 +219,8 @@ impl FakeHost {
 
     /// Serves the session `session`'s stream as the server does: a request
     /// is done, a TUI is opened by `claude --resume`, and a subscription is
-    /// sent the script's log from where it asks and then ended.
+    /// sent the script's log from where it asks, that it has caught up, one
+    /// event as it happens, and then ended.
     async fn serve_session(self: Arc<Self>, mut stream: adroit_link::Stream, session: String) {
         while let Ok(Some(message)) = stream.recv().await {
             let request: SessionRequest = serde_json::from_slice(&message).unwrap();
@@ -232,14 +233,21 @@ impl FakeHost {
             }
             let replies = match request {
                 SessionRequest::Subscribe { from } => {
-                    let mut replies: Vec<_> = (self.script.log)()
+                    let log = (self.script.log)();
+                    let end = log.last().map_or(0, |event| event.seq);
+                    let mut replies: Vec<_> = log
                         .into_iter()
                         .filter(|event| event.seq >= from)
                         .map(SessionReply::Event)
                         .collect();
-                    if replies.is_empty() {
-                        replies.push(SessionReply::Truncated { first: 1 });
-                    }
+                    replies.push(SessionReply::CaughtUp { last: end });
+                    replies.push(SessionReply::Event(SessionEvent {
+                        seq: end + 1,
+                        at: 0,
+                        kind: EventKind::TurnStarted {
+                            turn: "live".into(),
+                        },
+                    }));
                     for reply in replies {
                         let _ = stream.send(serde_json::to_vec(&reply).unwrap()).await;
                     }
