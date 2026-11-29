@@ -8,14 +8,16 @@ use std::time::Duration;
 use adroit_link::{Connection as Link, Stream};
 use adroit_model::Agent;
 use adroit_protocol::{
-    Content, Delivery, EventKind, Question, Reply, Role, SessionEvent, SessionReply, SessionRequest,
+    Content, Delivery, EventKind, Question, Reply, Role, SessionEvent, SessionReply,
+    SessionRequest, SessionSummary, SessionsReply,
 };
 
 use crate::work::{Unanswered, random_id};
 
 pub mod command;
 
-pub const USAGE: &str = "usage: adroit [--env <name>] drive start --agent codex|claude|pi|opencode --dir <dir> [--model <model>] [--resume <conversation>] [--id <id>]
+pub const USAGE: &str = "usage: adroit [--env <name>] drive start --agent codex|claude|pi|opencode --dir <dir> [--model <model>] [--resume <conversation>] [--name <name>] [--id <id>]
+       adroit [--env <name>] drive list [--json]
        adroit [--env <name>] drive send <id> [--steer|--follow-up] [-- <prompt>…]
        adroit [--env <name>] drive interrupt <id>
        adroit [--env <name>] drive answer <id> <ask> allow [--always] | deny [--reason <text>] | choose <n>… | text [<text>…]
@@ -35,6 +37,11 @@ pub enum Asked {
         dir: String,
         model: Option<String>,
         resume: Option<String>,
+        name: Option<String>,
+    },
+    /// Every session the server drives.
+    List {
+        json: bool,
     },
     /// A prompt; read from standard input when none is given.
     Send {
@@ -88,6 +95,8 @@ pub fn parse(args: &[String]) -> Result<Asked, String> {
     };
     let asked = match words.as_slice() {
         ["start", rest @ ..] => start(rest)?,
+        ["list"] => Asked::List { json: false },
+        ["list", "--json"] => Asked::List { json: true },
         ["send", id, rest @ ..] => {
             let (delivery, text) = match rest {
                 ["--steer", text @ ..] => (Some(Delivery::Steer), text),
@@ -162,7 +171,8 @@ pub fn parse(args: &[String]) -> Result<Asked, String> {
 }
 
 fn start(mut rest: &[&str]) -> Result<Asked, String> {
-    let (mut session, mut agent, mut dir, mut model, mut resume) = (None, None, None, None, None);
+    let (mut session, mut agent, mut dir) = (None, None, None);
+    let (mut model, mut resume, mut name) = (None, None, None);
     while let [flag, value, more @ ..] = rest {
         let slot = match *flag {
             "--id" => &mut session,
@@ -170,6 +180,7 @@ fn start(mut rest: &[&str]) -> Result<Asked, String> {
             "--dir" => &mut dir,
             "--model" => &mut model,
             "--resume" => &mut resume,
+            "--name" => &mut name,
             _ => return Err(USAGE.into()),
         };
         if slot.replace(value.to_string()).is_some() {
@@ -193,6 +204,7 @@ fn start(mut rest: &[&str]) -> Result<Asked, String> {
         dir: dir.ok_or("--dir names the folder the session works in")?,
         model,
         resume,
+        name,
     })
 }
 
@@ -333,6 +345,59 @@ pub async fn follow(
         }
     }
     Ok(())
+}
+
+/// Every session the server behind `link` drives, as its sessions stream
+/// lists them first.
+pub async fn listed(link: &Link) -> Result<Vec<SessionSummary>, Unanswered> {
+    let mut stream = link
+        .open("sessions")
+        .map_err(|e| Unanswered::Failed(format!("the server took no sessions stream: {e}")))?;
+    let answer = async {
+        while let Some(message) = stream.recv().await.map_err(sent)? {
+            if let Ok(SessionsReply::Listed { sessions }) = serde_json::from_slice(&message) {
+                return Ok(sessions);
+            }
+        }
+        Err(Unanswered::Failed(
+            "the server ended the sessions stream before it listed them".into(),
+        ))
+    };
+    let sessions = tokio::time::timeout(ANSWERS_IN, answer)
+        .await
+        .unwrap_or_else(|_| {
+            Err(Unanswered::Failed(
+                "the server did not answer in time".into(),
+            ))
+        });
+    stream.finish();
+    sessions
+}
+
+/// `sessions` as lines a person reads: each one's id, agent, how it stands,
+/// the number of its last event, its folder and its name.
+pub fn rows(sessions: &[SessionSummary]) -> String {
+    sessions
+        .iter()
+        .map(|session| {
+            let stands = match (session.running, session.waiting, session.working) {
+                (false, _, _) => "stopped",
+                (true, true, _) => "waiting",
+                (true, false, true) => "working",
+                (true, false, false) => "idle",
+            };
+            let mut row = format!(
+                "{}\t{}\t{stands}\t{}\t{}",
+                session.id, session.agent, session.last, session.dir
+            );
+            if let Some(name) = &session.name {
+                row.push('\t');
+                row.push_str(name);
+            }
+            row
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A message as its deltas have built it so far.
@@ -490,10 +555,34 @@ mod tests {
     }
 
     #[test]
+    fn each_session_is_listed_on_a_line_with_how_it_stands() {
+        let session = |id: &str, running, working, waiting, name: Option<&str>| SessionSummary {
+            id: id.into(),
+            agent: "codex".into(),
+            dir: "/w".into(),
+            name: name.map(Into::into),
+            conversation: None,
+            running,
+            working,
+            waiting,
+            last: 9,
+        };
+        assert_eq!(
+            rows(&[
+                session("a", true, true, true, Some("api")),
+                session("b", true, true, false, None),
+                session("c", true, false, false, None),
+                session("d", false, false, false, None),
+            ]),
+            "a\tcodex\twaiting\t9\t/w\tapi\nb\tcodex\tworking\t9\t/w\nc\tcodex\tidle\t9\t/w\nd\tcodex\tstopped\t9\t/w"
+        );
+    }
+
+    #[test]
     fn a_start_names_its_agent_and_folder() {
         assert_eq!(
             parse(&args(&[
-                "start", "--agent", "codex", "--dir", "/w", "--model", "gpt-5.5"
+                "start", "--agent", "codex", "--dir", "/w", "--model", "gpt-5.5", "--name", "api"
             ])),
             Ok(Asked::Start {
                 session: None,
@@ -501,6 +590,7 @@ mod tests {
                 dir: "/w".into(),
                 model: Some("gpt-5.5".into()),
                 resume: None,
+                name: Some("api".into()),
             })
         );
         assert!(parse(&args(&["start", "--dir", "/w"])).is_err());

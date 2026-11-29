@@ -473,3 +473,31 @@ async fn the_command_that_opens_the_agent_s_tui_is_printed() {
         serde_json::json!({"dir": "/work", "command": ["claude", "--resume", "c-1"]})
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sessions_driven_are_listed_and_one_is_named_at_its_start() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+
+    let out = run(home.adroit(&["drive", "list"]), "").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "s1\tcodex\twaiting\t6\t/work\tapi");
+    let out = run(home.adroit(&["drive", "list", "--json"]), "").await;
+    let listed: serde_json::Value = serde_json::from_str(&text(&out.stdout)).unwrap();
+    assert_eq!(listed[0]["name"], "api");
+
+    let out = run(
+        home.adroit(&[
+            "drive", "start", "--agent", "pi", "--dir", ".", "--name", "api",
+        ]),
+        "",
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let (_, request) = host.driven().remove(0);
+    assert!(
+        matches!(&request, SessionRequest::Start { name: Some(name), .. } if name == "api"),
+        "{request:?}"
+    );
+}

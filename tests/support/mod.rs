@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use adroit_link::{Connection, Identity, Origin, PeerFile, Server};
 use adroit_protocol::{
     Answer, Ask, CHANGE_NEEDS_AN_ID, Content, Event, EventKind, Hello, MutationState, Question,
-    RemoteEndpoint, Request, Role, SPOKEN, SessionEvent, SessionReply, SessionRequest, decode,
-    encode,
+    RemoteEndpoint, Request, Role, SPOKEN, SessionEvent, SessionReply, SessionRequest,
+    SessionSummary, SessionsReply, decode, encode,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -290,6 +290,9 @@ impl FakeHost {
                 "control" => {
                     tokio::spawn(self.clone().serve_control(stream));
                 }
+                "sessions" => {
+                    tokio::spawn(serve_sessions(stream));
+                }
                 name if name.starts_with("session/") => {
                     let session = name["session/".len()..].to_string();
                     tokio::spawn(self.clone().serve_session(stream, session));
@@ -399,4 +402,34 @@ pub async fn serve_remote(host: Arc<FakeHost>) -> (Served, String) {
         }
     });
     (served, address)
+}
+
+/// The one session the fake drives, as its sessions stream lists it.
+pub fn listed_session() -> SessionSummary {
+    SessionSummary {
+        id: "s1".into(),
+        agent: "codex".into(),
+        dir: "/work".into(),
+        name: Some("api".into()),
+        conversation: Some("c-1".into()),
+        running: true,
+        working: false,
+        waiting: true,
+        last: 6,
+    }
+}
+
+/// Serves the sessions stream as the server does: every session first, then
+/// nothing more until the client ends it.
+async fn serve_sessions(mut stream: adroit_link::Stream) {
+    let listed = SessionsReply::Listed {
+        sessions: vec![listed_session()],
+    };
+    if stream
+        .send(serde_json::to_vec(&listed).unwrap())
+        .await
+        .is_ok()
+    {
+        while let Ok(Some(_)) = stream.recv().await {}
+    }
 }

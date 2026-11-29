@@ -26,7 +26,8 @@ adroit env forget work
 A session can also be driven through its agent's own protocol, event by event:
 
 ```sh
-id=$(adroit drive start --agent codex --dir ~/src/api --model gpt-5.5)
+id=$(adroit drive start --agent codex --dir ~/src/api --model gpt-5.5 --name api)
+adroit drive list                       # id, agent, idle/working/waiting/stopped, last event, folder, name
 adroit drive send "$id" -- "find why the login test is flaky"
 adroit drive events "$id" --from 1      # what it logged; --follow for what comes next, --json for one event per line
 adroit drive answer "$id" a1 choose 1   # allow [--always], deny, text …

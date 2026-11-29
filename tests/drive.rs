@@ -3,10 +3,10 @@
 
 mod support;
 
-use adroit_cli_client::drive::{follow, request};
+use adroit_cli_client::drive::{follow, listed, request};
 use adroit_cli_client::work::Unanswered;
 use adroit_protocol::{Reply, SessionReply, SessionRequest};
-use support::{FakeHost, Script, linked};
+use support::{FakeHost, Script, linked, listed_session};
 
 #[tokio::test]
 async fn a_request_is_asked_on_the_session_s_own_stream_and_answered_by_its_id() {
@@ -117,4 +117,10 @@ async fn a_followed_session_is_told_each_event_as_it_happens_after_catching_up()
     .await
     .unwrap();
     assert_eq!(seqs, vec![6, 7]);
+}
+
+#[tokio::test]
+async fn the_sessions_a_server_drives_are_listed() {
+    let link = linked(FakeHost::new(Script::default())).await;
+    assert_eq!(listed(&link).await.unwrap(), vec![listed_session()]);
 }

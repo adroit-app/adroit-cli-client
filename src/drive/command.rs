@@ -6,7 +6,7 @@ use std::path::Path;
 
 use adroit_protocol::{Reply, SessionReply, SessionRequest};
 
-use super::{Asked, Teller, follow, new_session, parse, request, shell_words};
+use super::{Asked, Teller, follow, listed, new_session, parse, request, rows, shell_words};
 use crate::cli::{Target, failed};
 use crate::work::Unanswered;
 
@@ -68,6 +68,7 @@ fn done(asked: Asked, target: &Target) -> Result<String, Unanswered> {
             dir,
             model,
             resume,
+            name,
         } => {
             let dir = folder(&dir, target.local())?;
             let session = session.unwrap_or_else(new_session);
@@ -81,12 +82,20 @@ fn done(asked: Asked, target: &Target) -> Result<String, Unanswered> {
                         dir,
                         model,
                         resume,
-                        name: None,
+                        name,
                     })
                     .await
                 }
             })?;
             Ok(session)
+        }
+        Asked::List { json } => {
+            let sessions = target.linked(|link| async move { listed(&link).await })?;
+            Ok(match json {
+                true => serde_json::to_string(&sessions)
+                    .map_err(|e| Unanswered::Failed(e.to_string()))?,
+                false => rows(&sessions),
+            })
         }
         Asked::Send {
             session,
