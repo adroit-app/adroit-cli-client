@@ -43,6 +43,7 @@ Run `just ci` before reporting a change as done. CI runs the same recipe.
 | `src/` | each command's client side, the environments it links to, the client's key, and the work host's conversation over a link |
 | `tests/` | the commands run against an in-process server built on `adroit_link::Server` |
 | `docs/` | concept, ADRs, specs |
+| `scripts/` | what a release runs, and CI with it: stamping the version, packaging |
 
 ## Language
 
@@ -82,7 +83,7 @@ Scoped Commits:
 | `spec` | `docs/spec/` |
 | `ci` | `.github/` |
 | `nix` | `flake.nix`, `flake.lock` |
-| `tooling` | `justfile`, `rust-toolchain.toml`, `Cargo.toml`, `.envrc.sample`, `.gitattributes`, `.claude/` |
+| `tooling` | `justfile`, `scripts/`, `rust-toolchain.toml`, `Cargo.toml`, `.envrc.sample`, `.gitattributes`, `.claude/` |
 | `deps` | dependency updates |
 
 Add a row when a new area appears.
