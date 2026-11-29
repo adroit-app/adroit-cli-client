@@ -81,6 +81,7 @@ fn done(asked: Asked, target: &Target) -> Result<String, Unanswered> {
                         dir,
                         model,
                         resume,
+                        name: None,
                     })
                     .await
                 }

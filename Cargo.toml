@@ -18,9 +18,9 @@ path = "src/main.rs"
 [dependencies]
 # The contract every Adroit server and client speaks, pinned while it is
 # iterated on.
-adroit-link = { git = "https://github.com/adroit-app/adroit-link", rev = "dfa90d010e277b28b283b6a053dc9131ff98dd90" }
-adroit-model = { git = "https://github.com/adroit-app/adroit-link", rev = "dfa90d010e277b28b283b6a053dc9131ff98dd90" }
-adroit-protocol = { git = "https://github.com/adroit-app/adroit-link", rev = "dfa90d010e277b28b283b6a053dc9131ff98dd90" }
+adroit-link = { git = "https://github.com/adroit-app/adroit-link", rev = "4705f70d314487065bef9d89858b3e1edc25e499" }
+adroit-model = { git = "https://github.com/adroit-app/adroit-link", rev = "4705f70d314487065bef9d89858b3e1edc25e499" }
+adroit-protocol = { git = "https://github.com/adroit-app/adroit-link", rev = "4705f70d314487065bef9d89858b3e1edc25e499" }
 getrandom = "0.4.3"
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }
