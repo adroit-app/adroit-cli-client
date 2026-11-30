@@ -434,7 +434,8 @@ pub fn listed_session() -> SessionSummary {
 }
 
 /// Serves the sessions stream as the server does: every session first, then
-/// the first of them as it changes to stand idle; and then ends it.
+/// the first of them as it changes to stand idle, and as it is let go of; and
+/// then ends it.
 async fn serve_sessions(stream: adroit_link::Stream, sessions: Vec<SessionSummary>) {
     let mut replies = vec![SessionsReply::Listed {
         sessions: sessions.clone(),
@@ -445,6 +446,9 @@ async fn serve_sessions(stream: adroit_link::Stream, sessions: Vec<SessionSummar
             waiting: false,
             ..session.clone()
         },
+    }));
+    replies.extend(sessions.first().map(|session| SessionsReply::Removed {
+        id: session.id.clone(),
     }));
     for reply in replies {
         if stream

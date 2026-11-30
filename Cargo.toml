@@ -21,6 +21,7 @@ path = "src/main.rs"
 adroit-link = { git = "https://github.com/adroit-app/adroit-link", rev = "83c87e62b2bf61cde8391683e77062210b2461ee" }
 adroit-model = { git = "https://github.com/adroit-app/adroit-link", rev = "83c87e62b2bf61cde8391683e77062210b2461ee" }
 adroit-protocol = { git = "https://github.com/adroit-app/adroit-link", rev = "83c87e62b2bf61cde8391683e77062210b2461ee" }
+base64 = "0.23.1"
 getrandom = "0.4.3"
 regex = "1.13.2"
 serde = { version = "1.0.229", features = ["derive"] }

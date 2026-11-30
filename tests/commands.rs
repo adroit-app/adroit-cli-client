@@ -555,7 +555,13 @@ async fn the_sessions_are_watched_one_json_line_each() {
     assert_eq!(told["id"], "s1");
 
     let out = run(home.adroit(&["session", "watch"]), "").await;
-    assert_eq!(text(&out.stdout).lines().count(), 2);
+    let lines: Vec<serde_json::Value> = text(&out.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[1]["waiting"], false);
+    assert_eq!(lines[2], serde_json::json!({"id": "s1", "removed": true}));
     assert_eq!(out.status.code(), Some(1), "the fake ends the stream");
 }
 
@@ -775,4 +781,71 @@ async fn a_session_is_renamed_and_forgotten() {
         matches!(&driven[1], SessionRequest::Forget { .. }),
         "{driven:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn images_go_with_a_prompt_in_the_order_given() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+    std::fs::write(home.dir.path().join("shot.png"), b"png bytes").unwrap();
+    std::fs::write(home.dir.path().join("photo.JPG"), b"jpeg bytes").unwrap();
+    std::fs::write(home.dir.path().join("notes.txt"), b"text").unwrap();
+
+    let out = run(
+        home.adroit(&[
+            "session",
+            "send",
+            "api",
+            "--image",
+            "shot.png",
+            "--image",
+            "photo.JPG",
+            "--",
+            "look",
+        ]),
+        "",
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let (_, prompt) = host.driven().remove(0);
+    let SessionRequest::Prompt {
+        text: said, images, ..
+    } = prompt
+    else {
+        panic!("driven {prompt:?}");
+    };
+    assert_eq!(said, "look");
+    let images: Vec<_> = images
+        .into_iter()
+        .map(|image| (image.mime, image.data))
+        .collect();
+    assert_eq!(
+        images,
+        [
+            ("image/png".to_string(), "cG5nIGJ5dGVz".to_string()),
+            ("image/jpeg".to_string(), "anBlZyBieXRlcw==".to_string()),
+        ]
+    );
+
+    let out = run(
+        home.adroit(&[
+            "session",
+            "send",
+            "api",
+            "--image",
+            "notes.txt",
+            "--",
+            "look",
+        ]),
+        "",
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out.stderr).contains("png, jpeg, gif or webp"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(host.driven().len(), 1);
 }

@@ -214,13 +214,22 @@ pub async fn waited(
     }
 }
 
+/// What a watch is told of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watched<'a> {
+    /// How it stands, as listed or as it changed.
+    Stands(&'a SessionSummary),
+    /// It was let go of, by its id: it is listed no longer.
+    Removed(&'a str),
+}
+
 /// Each session the server behind `link` drives handed to `each`, as it is
-/// listed first and then as it changes, until the server ends the stream or
-/// `each` says to stop; with `once`, only as listed first.
+/// listed first and then as it changes or is let go of, until the server ends
+/// the stream or `each` says to stop; with `once`, only as listed first.
 pub async fn watched(
     link: &Link,
     once: bool,
-    mut each: impl FnMut(&SessionSummary) -> bool,
+    mut each: impl FnMut(Watched<'_>) -> bool,
 ) -> Result<(), Unanswered> {
     let mut stream = link
         .open("sessions")
@@ -228,18 +237,28 @@ pub async fn watched(
     while let Some(message) = stream.recv().await.map_err(sent)? {
         match serde_json::from_slice(&message) {
             Ok(SessionsReply::Listed { sessions }) => {
-                if !sessions.iter().all(&mut each) || once {
+                if !sessions
+                    .iter()
+                    .all(|session| each(Watched::Stands(session)))
+                    || once
+                {
                     stream.finish();
                     return Ok(());
                 }
             }
             Ok(SessionsReply::Changed { session }) => {
-                if !each(&session) {
+                if !each(Watched::Stands(&session)) {
                     stream.finish();
                     return Ok(());
                 }
             }
-            Ok(SessionsReply::Removed { .. }) | Err(_) => continue,
+            Ok(SessionsReply::Removed { id }) => {
+                if !each(Watched::Removed(&id)) {
+                    stream.finish();
+                    return Ok(());
+                }
+            }
+            Err(_) => continue,
         }
     }
     Err(Unanswered::Failed(

@@ -31,10 +31,10 @@ adroit session start --agent claude --dir ~/src/api --name api --permission-mode
 adroit session list                     # id, code, agent, idle/working/waiting/stopped, last event, folder, name
 adroit session show api --turns 2       # how it stands, and what its last turns said
 adroit session wait api --timeout 600   # until its turn ends or it asks something; exits 3 if it still works
-adroit session send api --follow-up -- "and the docs"
+adroit session send api --follow-up --image shot.png -- "and the page in the screenshot"
 adroit session events api --from 1      # what it logged; --follow for what comes next, --json for one event per line
 adroit session answer api a1 choose 1   # allow [--always], deny [--reason …], text …
-adroit session watch                    # each session as JSON, as listed and then as it changes
+adroit session watch                    # each session as JSON, as listed and as it changes; {"id":…,"removed":true} once forgotten
 adroit session changes api              # the files its tools changed
 adroit session interrupt api
 adroit session tui api                  # the command that opens it in its agent's own TUI

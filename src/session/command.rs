@@ -7,11 +7,12 @@ use std::path::Path;
 
 use adroit_link::Connection as Link;
 use adroit_model::Agent;
-use adroit_protocol::{Reply, SessionReply, SessionRequest, SessionSummary};
+use adroit_protocol::{PromptImage, Reply, SessionReply, SessionRequest, SessionSummary};
+use base64::Engine as _;
 
 use super::driven::{
-    Stands, Teller, changed, follow, last_turns, listed, logged, new_session, request, rows,
-    session_of, shell_words, stands, waited, watched,
+    Stands, Teller, Watched, changed, follow, last_turns, listed, logged, new_session, request,
+    rows, session_of, shell_words, stands, waited, watched,
 };
 use super::{Asked, Failure, Start, parse, permissions, prepared, printed};
 use crate::cli::{Target, block_on, failed};
@@ -290,7 +291,12 @@ fn done(asked: Asked, target: &Target) -> Result<Said, Unanswered> {
             session,
             text,
             delivery,
+            images,
         } => {
+            let images = images
+                .iter()
+                .map(|path| image(path))
+                .collect::<Result<_, _>>()?;
             let text = match text {
                 Some(text) => text,
                 None => stdin()?,
@@ -299,7 +305,7 @@ fn done(asked: Asked, target: &Target) -> Result<Said, Unanswered> {
                 id,
                 text,
                 delivery,
-                images: Vec::new(),
+                images,
             })
         }
         Asked::Wait {
@@ -326,8 +332,14 @@ fn done(asked: Asked, target: &Target) -> Result<Said, Unanswered> {
         }
         Asked::Watch { once } => {
             target.linked(|link| async move {
-                watched(&link, once, |session| {
-                    serde_json::to_string(session).is_ok_and(|line| writeln_out(&line))
+                watched(&link, once, |watched| {
+                    let line = match watched {
+                        Watched::Stands(session) => serde_json::to_string(session),
+                        Watched::Removed(id) => {
+                            serde_json::to_string(&serde_json::json!({ "id": id, "removed": true }))
+                        }
+                    };
+                    line.is_ok_and(|line| writeln_out(&line))
                 })
                 .await
             })?;
@@ -433,6 +445,33 @@ fn done(asked: Asked, target: &Target) -> Result<Said, Unanswered> {
             .into())
         }
     }
+}
+
+/// The image in the file at `path`, of a type its name says, to go with a
+/// prompt.
+fn image(path: &Path) -> Result<PromptImage, Unanswered> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    let mime = match extension.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => {
+            return Err(Unanswered::Failed(format!(
+                "{}: an image goes with a prompt as png, jpeg, gif or webp, named by its extension",
+                path.display()
+            )));
+        }
+    };
+    let bytes =
+        std::fs::read(path).map_err(|e| Unanswered::Failed(format!("{}: {e}", path.display())))?;
+    Ok(PromptImage {
+        mime: mime.into(),
+        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+    })
 }
 
 /// `line` written to standard output as it comes; whether it could be, so

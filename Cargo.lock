@@ -9,6 +9,7 @@ dependencies = [
  "adroit-link",
  "adroit-model",
  "adroit-protocol",
+ "base64",
  "getrandom 0.4.3",
  "libc",
  "regex",
@@ -95,6 +96,12 @@ checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bitflags"

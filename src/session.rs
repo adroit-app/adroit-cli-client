@@ -20,7 +20,7 @@ pub const USAGE: &str = "usage: adroit [--env <name>] session start [--agent cla
        adroit session start … [--worktree [--base <rev>]] [--background]   (from inside a session, without --scratch, --permission-mode or --id)
        adroit [--env <name>] session list [--dir <path>] [--ended] [--json]
        adroit [--env <name>] session show <session> [--turns <n>] [--json]
-       adroit [--env <name>] session send <session> [--steer|--follow-up] [-- <prompt>]
+       adroit [--env <name>] session send <session> [--steer|--follow-up] [--image <file>…] [-- <prompt>]
        adroit [--env <name>] session wait <session> [--timeout <secs>] [--json]
        adroit [--env <name>] session watch [--once]
        adroit [--env <name>] session events <session> [--from <seq>] [--follow] [--json]
@@ -155,6 +155,8 @@ pub enum Asked {
         session: String,
         text: Option<String>,
         delivery: Option<Delivery>,
+        /// Image files that go with it, in their order.
+        images: Vec<PathBuf>,
     },
     Wait {
         session: String,
@@ -315,15 +317,21 @@ pub fn parse(args: &[String]) -> Result<Asked, String> {
             }
         }
         ["send", id, rest @ ..] => {
-            let (delivery, text) = match rest {
-                ["--steer", text @ ..] => (Some(Delivery::Steer), text),
-                ["--follow-up", text @ ..] => (Some(Delivery::FollowUp), text),
-                text => (None, text),
+            let (delivery, mut rest) = match rest {
+                ["--steer", rest @ ..] => (Some(Delivery::Steer), rest),
+                ["--follow-up", rest @ ..] => (Some(Delivery::FollowUp), rest),
+                rest => (None, rest),
             };
+            let mut images = Vec::new();
+            while let ["--image", path, more @ ..] = rest {
+                images.push(PathBuf::from(path));
+                rest = more;
+            }
             Asked::Send {
                 session: session(id)?,
-                text: prompt(text)?,
+                text: prompt(rest)?,
                 delivery,
+                images,
             }
         }
         ["wait", id, rest @ ..] => {
@@ -831,6 +839,7 @@ mod tests {
                 session: "s".into(),
                 text: Some("and the docs".into()),
                 delivery: Some(Delivery::Steer),
+                images: Vec::new(),
             })
         );
         assert_eq!(
@@ -839,8 +848,27 @@ mod tests {
                 session: "s".into(),
                 text: None,
                 delivery: None,
+                images: Vec::new(),
             })
         );
+        assert_eq!(
+            asked(&[
+                "send",
+                "s",
+                "--follow-up",
+                "--image",
+                "a.png",
+                "--image",
+                "b.png"
+            ]),
+            Ok(Asked::Send {
+                session: "s".into(),
+                text: None,
+                delivery: Some(Delivery::FollowUp),
+                images: vec!["a.png".into(), "b.png".into()],
+            })
+        );
+        assert!(asked(&["send", "s", "--image"]).is_err());
         assert!(asked(&["send", "s", "loose"]).is_err());
         assert!(asked(&["send", "s", "--"]).is_err());
         assert_eq!(

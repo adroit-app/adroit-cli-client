@@ -3,7 +3,9 @@
 
 mod support;
 
-use adroit_cli_client::session::driven::{Stands, follow, listed, request, waited, watched};
+use adroit_cli_client::session::driven::{
+    Stands, Watched, follow, listed, request, waited, watched,
+};
 use adroit_cli_client::work::Unanswered;
 use std::time::Duration;
 
@@ -209,12 +211,15 @@ async fn a_session_that_waits_or_ended_is_told_so_at_once() {
 async fn the_sessions_are_watched_as_listed_and_then_as_they_change() {
     let link = linked(FakeHost::new(Script::default())).await;
     let mut seen = Vec::new();
-    let ended = watched(&link, false, |session| {
-        seen.push(session.waiting);
+    let ended = watched(&link, false, |watched| {
+        seen.push(match watched {
+            Watched::Stands(session) => format!("{} waiting {}", session.id, session.waiting),
+            Watched::Removed(id) => format!("{id} removed"),
+        });
         true
     })
     .await;
-    assert_eq!(seen, vec![true, false]);
+    assert_eq!(seen, ["s1 waiting true", "s1 waiting false", "s1 removed"]);
     assert!(ended.is_err(), "the server ended the stream");
 
     let mut seen = 0;
