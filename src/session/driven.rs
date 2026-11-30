@@ -239,7 +239,7 @@ pub async fn watched(
                     return Ok(());
                 }
             }
-            Err(_) => continue,
+            Ok(SessionsReply::Removed { .. }) | Err(_) => continue,
         }
     }
     Err(Unanswered::Failed(
