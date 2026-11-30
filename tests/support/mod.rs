@@ -279,6 +279,8 @@ impl FakeHost {
                 | SessionRequest::Stop { id }
                 | SessionRequest::Prompt { id, .. }
                 | SessionRequest::Interrupt { id }
+                | SessionRequest::Rename { id, .. }
+                | SessionRequest::Forget { id }
                 | SessionRequest::Answer { id, .. } => vec![
                     // Another client's answer is told on every stream.
                     SessionReply::Done {

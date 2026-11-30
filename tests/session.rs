@@ -79,6 +79,7 @@ async fn a_request_whose_answer_is_lost_is_unknown_and_not_asked_again() {
         id,
         text: "fix it".into(),
         delivery: None,
+        images: Vec::new(),
     })
     .await
     .unwrap_err();

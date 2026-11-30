@@ -265,6 +265,8 @@ pub async fn asked(
         | SessionRequest::Prompt { id, .. }
         | SessionRequest::Interrupt { id }
         | SessionRequest::Answer { id, .. }
+        | SessionRequest::Rename { id, .. }
+        | SessionRequest::Forget { id }
         | SessionRequest::Tui { id } => id.clone(),
         SessionRequest::Subscribe { .. } => {
             return Err(Unanswered::Failed(

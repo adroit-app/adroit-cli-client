@@ -155,6 +155,9 @@ fn started(start: Start, target: &Target) -> Result<Said, Unanswered> {
                 resume: None,
                 name: start.name,
                 permission_mode: start.permission_mode,
+                profile: None,
+                permissions: None,
+                scratch: false,
             })
             .await?;
             prompted(&link, &session, prompt)
@@ -176,6 +179,7 @@ async fn prompted(link: &Link, session: &str, text: String) -> Result<SessionRep
         id,
         text,
         delivery: None,
+        images: Vec::new(),
     })
     .await
 }
@@ -290,6 +294,7 @@ fn done(asked: Asked, target: &Target) -> Result<Said, Unanswered> {
                 id,
                 text,
                 delivery,
+                images: Vec::new(),
             })
         }
         Asked::Wait {
@@ -378,6 +383,9 @@ fn done(asked: Asked, target: &Target) -> Result<Said, Unanswered> {
                     resume: found.conversation.clone(),
                     name: None,
                     permission_mode: None,
+                    profile: None,
+                    permissions: None,
+                    scratch: false,
                 })
                 .await?;
                 match text {
