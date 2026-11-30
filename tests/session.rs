@@ -3,9 +3,13 @@
 
 mod support;
 
-use adroit_cli_client::drive::{follow, listed, request};
+use adroit_cli_client::session::driven::{Stands, follow, listed, request, waited, watched};
 use adroit_cli_client::work::Unanswered;
-use adroit_protocol::{Reply, SessionReply, SessionRequest};
+use std::time::Duration;
+
+use adroit_protocol::{
+    EventKind, Reply, SessionEvent, SessionReply, SessionRequest, SessionSummary,
+};
 use support::{FakeHost, Script, linked, listed_session};
 
 #[tokio::test]
@@ -87,9 +91,12 @@ async fn what_a_session_has_logged_is_told_from_the_number_asked_up_to_where_it_
     let host = FakeHost::new(Script::default());
     let link = linked(host.clone()).await;
     let mut told = Vec::new();
-    follow(&link, "s1", 3, false, |reply| told.push(reply.clone()))
-        .await
-        .unwrap();
+    follow(&link, "s1", 3, false, |reply| {
+        told.push(reply.clone());
+        true
+    })
+    .await
+    .unwrap();
     let seqs: Vec<_> = told
         .iter()
         .filter_map(|reply| match reply {
@@ -113,6 +120,7 @@ async fn a_followed_session_is_told_each_event_as_it_happens_after_catching_up()
         if let SessionReply::Event(event) = reply {
             seqs.push(event.seq);
         }
+        true
     })
     .await
     .unwrap();
@@ -123,4 +131,97 @@ async fn a_followed_session_is_told_each_event_as_it_happens_after_catching_up()
 async fn the_sessions_a_server_drives_are_listed() {
     let link = linked(FakeHost::new(Script::default())).await;
     assert_eq!(listed(&link).await.unwrap(), vec![listed_session()]);
+}
+
+fn working(last: u64) -> SessionSummary {
+    SessionSummary {
+        working: true,
+        waiting: false,
+        last,
+        ..listed_session()
+    }
+}
+
+#[tokio::test]
+async fn a_wait_goes_on_from_the_last_event_listed_until_the_agent_asks() {
+    let host = FakeHost::new(Script::default());
+    let link = linked(host.clone()).await;
+    let stood = waited(&link, &working(2), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(stood, Stands::Waiting);
+    assert_eq!(
+        host.driven(),
+        vec![("s1".to_string(), SessionRequest::Subscribe { from: 3 })]
+    );
+}
+
+#[tokio::test]
+async fn a_wait_ends_with_the_turn() {
+    fn no_ask() -> Vec<SessionEvent> {
+        let mut log = support::a_turn();
+        log.retain(|event| !matches!(event.kind, EventKind::Asked { .. }));
+        log
+    }
+    let link = linked(FakeHost::new(Script {
+        log: no_ask,
+        ..Script::default()
+    }))
+    .await;
+    let stood = waited(&link, &working(2), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(stood, Stands::Idle);
+}
+
+#[tokio::test]
+async fn a_session_still_working_once_the_wait_is_over_is_told_so() {
+    let link = linked(FakeHost::new(Script {
+        hold: true,
+        ..Script::default()
+    }))
+    .await;
+    let stood = waited(&link, &working(6), Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert_eq!(stood, Stands::Working);
+}
+
+#[tokio::test]
+async fn a_session_that_waits_or_ended_is_told_so_at_once() {
+    let host = FakeHost::new(Script::default());
+    let link = linked(host.clone()).await;
+    let stood = waited(&link, &listed_session(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(stood, Stands::Waiting);
+    let ended = SessionSummary {
+        running: false,
+        ..listed_session()
+    };
+    let stood = waited(&link, &ended, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(stood, Stands::Stopped);
+    assert!(host.driven().is_empty());
+}
+
+#[tokio::test]
+async fn the_sessions_are_watched_as_listed_and_then_as_they_change() {
+    let link = linked(FakeHost::new(Script::default())).await;
+    let mut seen = Vec::new();
+    let ended = watched(&link, false, |session| {
+        seen.push(session.waiting);
+        true
+    })
+    .await;
+    assert_eq!(seen, vec![true, false]);
+    assert!(ended.is_err(), "the server ended the stream");
+
+    let mut seen = 0;
+    watched(&link, true, |_| {
+        seen += 1;
+        true
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen, 1);
 }

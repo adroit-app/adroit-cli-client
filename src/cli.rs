@@ -4,7 +4,7 @@ use crate::delegation::Acting;
 use crate::env;
 use crate::work::{self, Ran, Unanswered};
 
-pub const USAGE: &str = "usage: adroit [--env <name>] session …\n       adroit [--env <name>] terminal …\n       adroit [--env <name>] drive …\n       adroit env list|pair|forget …\n       adroit --version";
+pub const USAGE: &str = "usage: adroit [--env <name>] session …\n       adroit [--env <name>] terminal …\n       adroit env list|pair|forget …\n       adroit --version";
 
 /// What `adroit` does, by its arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -12,7 +12,6 @@ pub enum Command {
     Version,
     Session(Vec<String>),
     Terminal(Vec<String>),
-    Drive(Vec<String>),
     Env(Vec<String>),
 }
 
@@ -36,7 +35,6 @@ pub fn parse(args: &[String]) -> Result<(Option<String>, Command), String> {
         Some((word, [])) if word == "--version" || word == "version" => Command::Version,
         Some((word, rest)) if word == "session" => Command::Session(rest.to_vec()),
         Some((word, rest)) if word == "terminal" => Command::Terminal(rest.to_vec()),
-        Some((word, rest)) if word == "drive" => Command::Drive(rest.to_vec()),
         Some((word, rest)) if word == "env" => Command::Env(rest.to_vec()),
         _ => return Err(USAGE.into()),
     };
@@ -100,7 +98,7 @@ impl Target {
     /// input, in the folder this runs in.
     pub fn ran(&self, args: Vec<String>, input: Option<String>) -> Result<Ran, Unanswered> {
         let cwd = std::env::current_dir().map_err(|e| Unanswered::Failed(e.to_string()))?;
-        let waits = crate::terminal::waits_for(&args).or_else(|| crate::session::waits_for(&args));
+        let waits = crate::terminal::waits_for(&args);
         let scoped = self.local();
         self.linked(|link| async move { work::ran(&link, args, cwd, input, waits, scoped).await })
     }
@@ -141,9 +139,8 @@ pub fn run(args: &[String]) -> i32 {
             println!("adroit {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        Command::Session(rest) => crate::session::cli(&rest, &Target { environment }),
+        Command::Session(rest) => crate::session::command::cli(&rest, &Target { environment }),
         Command::Terminal(rest) => crate::terminal::cli(&rest, &Target { environment }),
-        Command::Drive(rest) => crate::drive::command::cli(&rest, &Target { environment }),
         Command::Env(rest) => env_cli(&rest),
     }
 }

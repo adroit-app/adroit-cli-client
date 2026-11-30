@@ -29,6 +29,11 @@ pub struct Script {
     pub answer: fn(&[String], &Path, Option<&str>) -> Answer,
     /// The log every driven session holds.
     pub log: fn() -> Vec<SessionEvent>,
+    /// The sessions its sessions stream lists.
+    pub sessions: fn() -> Vec<SessionSummary>,
+    /// Whether a subscription is held open once told the live event, as a
+    /// session whose turn goes on.
+    pub hold: bool,
 }
 
 impl Default for Script {
@@ -39,6 +44,8 @@ impl Default for Script {
             hang_up: false,
             answer: echo,
             log: a_turn,
+            sessions: || vec![listed_session()],
+            hold: false,
         }
     }
 }
@@ -251,6 +258,9 @@ impl FakeHost {
                     for reply in replies {
                         let _ = stream.send(serde_json::to_vec(&reply).unwrap()).await;
                     }
+                    if self.script.hold {
+                        while let Ok(Some(_)) = stream.recv().await {}
+                    }
                     stream.finish();
                     return;
                 }
@@ -291,7 +301,7 @@ impl FakeHost {
                     tokio::spawn(self.clone().serve_control(stream));
                 }
                 "sessions" => {
-                    tokio::spawn(serve_sessions(stream));
+                    tokio::spawn(serve_sessions(stream, (self.script.sessions)()));
                 }
                 name if name.starts_with("session/") => {
                     let session = name["session/".len()..].to_string();
@@ -412,6 +422,7 @@ pub fn listed_session() -> SessionSummary {
         dir: "/work".into(),
         name: Some("api".into()),
         conversation: Some("c-1".into()),
+        code: Some("k7f3".into()),
         running: true,
         working: false,
         waiting: true,
@@ -421,16 +432,26 @@ pub fn listed_session() -> SessionSummary {
 }
 
 /// Serves the sessions stream as the server does: every session first, then
-/// nothing more until the client ends it.
-async fn serve_sessions(mut stream: adroit_link::Stream) {
-    let listed = SessionsReply::Listed {
-        sessions: vec![listed_session()],
-    };
-    if stream
-        .send(serde_json::to_vec(&listed).unwrap())
-        .await
-        .is_ok()
-    {
-        while let Ok(Some(_)) = stream.recv().await {}
+/// the first of them as it changes to stand idle; and then ends it.
+async fn serve_sessions(stream: adroit_link::Stream, sessions: Vec<SessionSummary>) {
+    let mut replies = vec![SessionsReply::Listed {
+        sessions: sessions.clone(),
+    }];
+    replies.extend(sessions.first().map(|session| SessionsReply::Changed {
+        session: SessionSummary {
+            working: false,
+            waiting: false,
+            ..session.clone()
+        },
+    }));
+    for reply in replies {
+        if stream
+            .send(serde_json::to_vec(&reply).unwrap())
+            .await
+            .is_err()
+        {
+            return;
+        }
     }
+    stream.finish();
 }

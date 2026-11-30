@@ -1,37 +1,42 @@
-//! `adroit session …`: start a session, list, show, message, wait for, watch
-//! and steer the sessions of the environment's server. The server runs each
-//! command; what is read here is what only this side has — the prompt or
-//! the key on standard input, and the credential of a session it runs in.
+//! `adroit session …`: the sessions the environment's server drives through
+//! their agents' own protocols — started, listed, shown, prompted, waited
+//! for, watched, answered, interrupted, ended, resumed and opened in the
+//! agent's own TUI. A start asked from inside a session goes to that
+//! session's delegation socket instead, which opens the new one beside it.
 
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use adroit_model::links::TURNS;
-use adroit_model::{AgentPermissions, CustomPermissions, MessageId};
-use serde::Deserialize;
-use serde_json::Value;
+use adroit_model::{AgentPermissions, CustomPermissions};
+use adroit_protocol::{Delivery, Reply};
 
-use crate::cli::Target;
-use crate::delegation::{self, Started};
+use crate::delegation::Started;
 
-pub const START_USAGE: &str = "usage: adroit session start [--dir <path>] [--worktree [--base <rev>]] [--name <name>] [--background] [--permissions <default|read_only> | --permissions-file <path>] [--agent <claude|codex|pi|opencode>] [--profile <id>] [--model <model>] [--json] [-- <prompt>]";
+pub mod command;
+pub mod driven;
 
-pub const EXPLAIN_USAGE: &str = "usage: adroit session explain <session> [--json]";
-
-pub const USAGE: &str = "usage: adroit session list [--dir <path>] [--ended] [--json]\n       adroit session show <session> [--turns <n>] [--json]\n       adroit session send <session> --from <name> [--json] [-- <prompt>]\n       adroit session wait <session> [--timeout <secs>] [--json]\n       adroit session watch [--since <seq>] [--once]\n       adroit session answer <session> --question <id> (--allow | --deny [--reason <text>] | --reply <text>...) [--json] < key\n       adroit session interrupt|end <session> [--json] < key\n       adroit session resume <session> [--from <name> [-- <prompt>]] [--json]\n       adroit session open|changes <session> [--json]\n       adroit session profiles [--json]";
+pub const USAGE: &str = "usage: adroit [--env <name>] session start [--agent claude|codex|pi|opencode] [--dir <path>] [--model <model>] [--name <name>] [--permission-mode <mode>] [--id <id>] [--json] [-- <prompt>]
+       adroit session start … [--worktree [--base <rev>]] [--background] [--permissions <default|read_only> | --permissions-file <path>] [--profile <id>]   (from inside a session)
+       adroit [--env <name>] session list [--dir <path>] [--ended] [--json]
+       adroit [--env <name>] session show <session> [--turns <n>] [--json]
+       adroit [--env <name>] session send <session> [--steer|--follow-up] [-- <prompt>]
+       adroit [--env <name>] session wait <session> [--timeout <secs>] [--json]
+       adroit [--env <name>] session watch [--once]
+       adroit [--env <name>] session events <session> [--from <seq>] [--follow] [--json]
+       adroit [--env <name>] session answer <session> <ask> allow [--always] | deny [--reason <text>] | choose <n>… | text [<text>…]
+       adroit [--env <name>] session interrupt|end <session>
+       adroit [--env <name>] session resume <session> [-- <prompt>]
+       adroit [--env <name>] session tui|changes <session> [--json]
+A session is named by its id, its code, or a name no other session has.";
 
 /// How long a wait waits unless told.
 const WAIT: Duration = Duration::from_secs(60);
 const WAIT_MOST: u64 = 24 * 60 * 60;
-/// How long the server holds a watch's ask while nothing changes.
-const PATIENCE: Duration = Duration::from_secs(25);
-/// How long a watch waits before it asks a server that went away again.
-const AGAIN: Duration = Duration::from_secs(1);
 
 /// What `adroit session start` was asked for.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Start {
+pub struct Start {
     dir: Option<PathBuf>,
     worktree: bool,
     base: Option<String>,
@@ -41,6 +46,10 @@ struct Start {
     agent: Option<adroit_model::Agent>,
     profile: Option<adroit_model::profile::ProfileId>,
     model: Option<String>,
+    /// The agent's own permission mode, in its own words.
+    permission_mode: Option<String>,
+    /// The id the new session goes by, when the caller picks it.
+    id: Option<String>,
     /// Only listed, never opened in a window.
     background: bool,
     /// What was started is printed as JSON rather than its name alone.
@@ -82,6 +91,11 @@ fn parse_start(args: &[String]) -> Option<Start> {
                 }
                 asked.model = Some(model.into());
             }
+            "--permission-mode" => asked.permission_mode = Some(rest.next()?.clone()),
+            "--id" => {
+                let id = rest.next()?;
+                asked.id = Some(driven::is_session(id).then(|| id.clone())?);
+            }
             "--" => {
                 let words: Vec<&str> = rest.by_ref().map(String::as_str).collect();
                 asked.prompt = Some(words.join(" "));
@@ -92,200 +106,314 @@ fn parse_start(args: &[String]) -> Option<Start> {
     (asked.worktree || asked.base.is_none()).then_some(asked)
 }
 
-/// How a session is steered: answered, interrupted or ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Given {
-    Allow,
-    Deny {
-        reason: Option<String>,
-    },
-    /// One for each question asked at once, in their order.
-    Replies(Vec<String>),
+impl Start {
+    /// An option given that a start asked from inside a session, or from
+    /// outside one, does not take; and why.
+    fn misplaced(&self, inside: bool) -> Option<String> {
+        let given = match inside {
+            false => [
+                ("--worktree", self.worktree),
+                ("--background", self.background),
+                (
+                    "--permissions",
+                    self.permissions != AgentPermissions::Default,
+                ),
+                ("--permissions-file", self.permissions_file.is_some()),
+                ("--profile", self.profile.is_some()),
+            ]
+            .to_vec(),
+            true => [
+                ("--permission-mode", self.permission_mode.is_some()),
+                ("--id", self.id.is_some()),
+            ]
+            .to_vec(),
+        };
+        let (flag, _) = given.into_iter().find(|(_, given)| *given)?;
+        Some(match inside {
+            false => format!("{flag} is taken only by a start one session asks for another"),
+            true => format!("{flag} is taken only by a start asked outside a session"),
+        })
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Act {
-    Answer { question: MessageId, given: Given },
-    Interrupt,
-    End,
-}
-
-/// What one of the commands on existing sessions asks.
+/// What `adroit session <args>` asks.
 #[derive(Debug, PartialEq, Eq)]
-enum Asked {
+pub enum Asked {
+    Start(Start),
     List {
-        dir: Option<PathBuf>,
+        dir: Option<String>,
+        /// Whether sessions whose driver ended are listed too.
         ended: bool,
+        json: bool,
     },
+    /// How the session stands, and what its last `turns` turns said.
     Show {
         session: String,
         turns: usize,
+        json: bool,
     },
+    /// A prompt; read from standard input when none is given.
     Send {
         session: String,
-        from: String,
-        /// None when it is to be read from standard input.
-        prompt: Option<String>,
+        text: Option<String>,
+        delivery: Option<Delivery>,
     },
     Wait {
         session: String,
         timeout: Duration,
+        json: bool,
     },
+    /// Each session as it is listed, then as it changes; with `once`, only
+    /// as listed.
     Watch {
-        since: Option<i64>,
         once: bool,
     },
-    Steer {
+    /// What the log holds from `from` on; with `follow`, then each event as
+    /// it happens.
+    Events {
         session: String,
-        act: Act,
+        from: u64,
+        follow: bool,
+        json: bool,
     },
+    /// An answer; a text one is read from standard input when none is given.
+    Answer {
+        session: String,
+        ask: String,
+        reply: Option<Reply>,
+    },
+    Interrupt {
+        session: String,
+    },
+    End {
+        session: String,
+    },
+    /// Its agent started again on its conversation, and prompted when a
+    /// prompt is given.
     Resume {
         session: String,
-        /// Who asks it for work as it is resumed.
-        from: Option<String>,
-        /// None when it is to be read from standard input.
-        prompt: Option<String>,
+        text: Option<String>,
     },
-    Open {
+    Tui {
         session: String,
+        json: bool,
     },
+    /// The files its tools changed.
     Changes {
         session: String,
+        json: bool,
     },
-    Profiles,
+    /// A command of sessions shown on a screen, which driven sessions do
+    /// without; and what to do instead.
+    Gone(&'static str),
 }
 
-/// What `adroit session <args>` asks of existing sessions, and whether as
-/// JSON; none when `args` do not say it.
-fn parse(args: &[String]) -> Option<(Asked, bool)> {
-    let (operation, rest) = args.split_first()?;
-    let (mut session, mut dir, mut turns, mut from) = (None, None, None, None);
-    let (mut timeout, mut prompt) = (None, None);
-    let (mut since, mut once) = (None, false);
-    let (mut question, mut given, mut reason) = (None, None, None);
-    let mut replies = Vec::new();
-    let (mut ended, mut json) = (false, false);
-    let mut rest = rest.iter();
-    while let Some(arg) = rest.next() {
-        match (operation.as_str(), arg.as_str()) {
-            (_, "--json") => json = true,
-            ("list", "--dir") if dir.is_none() => dir = Some(PathBuf::from(rest.next()?)),
-            ("list", "--ended") => ended = true,
-            ("show", "--turns") if turns.is_none() => {
-                turns = Some(rest.next()?.parse().ok().filter(|n| *n <= TURNS)?);
+impl Asked {
+    /// Why a session may not ask this of another, if it may not.
+    fn refused_to_a_session(&self) -> Option<&'static str> {
+        match self {
+            Asked::Send { .. } | Asked::Resume { text: Some(_), .. } => Some(
+                "a session asks another for work with the `request` tool, and tells it what it should know with the `send` tool",
+            ),
+            Asked::Answer { .. } | Asked::Interrupt { .. } | Asked::End { .. } => {
+                Some("a session cannot answer, interrupt or end another")
             }
-            ("send" | "resume", "--from") if from.is_none() => from = Some(rest.next()?.clone()),
-            ("send" | "resume", "--") => {
-                let words: Vec<&str> = rest.by_ref().map(String::as_str).collect();
-                prompt = Some(words.join(" "));
-            }
-            ("wait", "--timeout") if timeout.is_none() => {
-                let secs = rest.next()?.parse().ok();
-                timeout = Some(secs.filter(|s| (1..=WAIT_MOST).contains(s))?);
-            }
-            ("watch", "--since") if since.is_none() => {
-                since = Some(rest.next()?.parse().ok().filter(|n| *n >= 0)?);
-            }
-            ("watch", "--once") => once = true,
-            ("answer", "--question") if question.is_none() => {
-                question = Some(rest.next()?.parse().ok()?);
-            }
-            ("answer", "--allow") if given.is_none() => given = Some(Given::Allow),
-            ("answer", "--deny") if given.is_none() => {
-                given = Some(Given::Deny { reason: None });
-            }
-            ("answer", "--reason") if reason.is_none() => reason = Some(rest.next()?.clone()),
-            ("answer", "--reply") => replies.push(rest.next()?.clone()),
-            (
-                "show" | "send" | "wait" | "answer" | "interrupt" | "end" | "resume" | "open"
-                | "changes",
-                word,
-            ) if !word.starts_with('-') && session.is_none() => {
-                session = Some(word.to_string());
-            }
-            _ => return None,
-        }
-    }
-    let asked = match operation.as_str() {
-        "list" => Asked::List { dir, ended },
-        "show" => Asked::Show {
-            session: session?,
-            turns: turns.unwrap_or(1),
-        },
-        "send" => Asked::Send {
-            session: session?,
-            from: from?,
-            prompt,
-        },
-        "wait" => Asked::Wait {
-            session: session?,
-            timeout: timeout.map_or(WAIT, Duration::from_secs),
-        },
-        "watch" => Asked::Watch { since, once },
-        "answer" => Asked::Steer {
-            session: session?,
-            act: Act::Answer {
-                question: question?,
-                given: answered(given, reason, replies)?,
-            },
-        },
-        "resume" if from.is_some() || prompt.is_none() => Asked::Resume {
-            session: session?,
-            from,
-            prompt,
-        },
-        "open" => Asked::Open { session: session? },
-        "changes" => Asked::Changes { session: session? },
-        "profiles" => Asked::Profiles,
-        "interrupt" => Asked::Steer {
-            session: session?,
-            act: Act::Interrupt,
-        },
-        "end" => Asked::Steer {
-            session: session?,
-            act: Act::End,
-        },
-        _ => return None,
-    };
-    Some((asked, json))
-}
-
-/// The one answer the options give; none when they give none or several.
-fn answered(given: Option<Given>, reason: Option<String>, replies: Vec<String>) -> Option<Given> {
-    match (given, reason, replies.is_empty()) {
-        (Some(Given::Deny { .. }), reason, true) => Some(Given::Deny { reason }),
-        (Some(given), None, true) => Some(given),
-        (None, None, false) => Some(Given::Replies(replies)),
-        _ => None,
-    }
-}
-
-/// Whether `explain` is asked as the server answers it: of a session, by
-/// its name.
-fn explains(args: &[String]) -> bool {
-    match args {
-        [session] => !session.starts_with('-'),
-        [a, b] => {
-            let session = match (a.as_str(), b.as_str()) {
-                ("--json", session) | (session, "--json") => session,
-                _ => return false,
-            };
-            !session.starts_with('-')
-        }
-        _ => false,
-    }
-}
-
-/// How long `adroit <args>` may wait for a session, when it is a wait.
-pub fn waits_for(args: &[String]) -> Option<Duration> {
-    match args.split_first() {
-        Some((session, rest)) if session == "session" => match parse(rest)?.0 {
-            Asked::Wait { timeout, .. } => Some(timeout),
-            Asked::Watch { .. } => Some(PATIENCE),
             _ => None,
-        },
-        _ => None,
+        }
     }
+}
+
+/// The options given after a command, each once: those that take a value
+/// with it, the others alone.
+struct Options<'a> {
+    given: Vec<(&'a str, Option<&'a str>)>,
+}
+
+impl<'a> Options<'a> {
+    fn of(mut rest: &[&'a str], valued: &[&str], alone: &[&str]) -> Result<Self, String> {
+        let mut given: Vec<(&'a str, Option<&'a str>)> = Vec::new();
+        loop {
+            let (flag, value, more) = match rest {
+                [] => break,
+                [flag, value, more @ ..] if valued.contains(flag) => (*flag, Some(*value), more),
+                [flag, more @ ..] if alone.contains(flag) => (*flag, None, more),
+                _ => return Err(USAGE.into()),
+            };
+            if given.iter().any(|(seen, _)| *seen == flag) {
+                return Err(format!("{flag} is given once"));
+            }
+            given.push((flag, value));
+            rest = more;
+        }
+        Ok(Self { given })
+    }
+
+    fn has(&self, flag: &str) -> bool {
+        self.given.iter().any(|(seen, _)| *seen == flag)
+    }
+
+    fn value(&self, flag: &str) -> Option<&'a str> {
+        self.given
+            .iter()
+            .find(|(seen, _)| *seen == flag)
+            .and_then(|(_, value)| *value)
+    }
+}
+
+/// What `args`, the words after `adroit session`, ask; why not, when they
+/// ask nothing it does.
+pub fn parse(args: &[String]) -> Result<Asked, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let session = |word: &str| match word.starts_with('-') {
+        true => Err(USAGE.to_string()),
+        false => Ok(word.to_string()),
+    };
+    let asked = match words.as_slice() {
+        ["start", ..] => Asked::Start(parse_start(&args[1..]).ok_or(USAGE)?),
+        ["open", ..] => Asked::Gone(
+            "`session open` is gone: a session is driven through its agent's protocol, not shown on a screen; `adroit session tui <session>` prints the command that opens it in its agent's own TUI",
+        ),
+        ["explain", ..] => Asked::Gone(
+            "`session explain` is gone: it judged a session by its screen; `adroit session events <session>` tells what it does",
+        ),
+        ["profiles", ..] => Asked::Gone(
+            "`session profiles` is gone: `adroit session start` names the agent with --agent and its model with --model",
+        ),
+        ["list", rest @ ..] => {
+            let options = Options::of(rest, &["--dir"], &["--ended", "--json"])?;
+            Asked::List {
+                dir: options.value("--dir").map(Into::into),
+                ended: options.has("--ended"),
+                json: options.has("--json"),
+            }
+        }
+        ["show", id, rest @ ..] => {
+            let options = Options::of(rest, &["--turns"], &["--json"])?;
+            let turns = match options.value("--turns") {
+                None => 1,
+                Some(turns) => turns
+                    .parse()
+                    .ok()
+                    .filter(|turns| (1..=TURNS).contains(turns))
+                    .ok_or(format!("--turns takes a number from 1 to {TURNS}"))?,
+            };
+            Asked::Show {
+                session: session(id)?,
+                turns,
+                json: options.has("--json"),
+            }
+        }
+        ["send", id, rest @ ..] => {
+            let (delivery, text) = match rest {
+                ["--steer", text @ ..] => (Some(Delivery::Steer), text),
+                ["--follow-up", text @ ..] => (Some(Delivery::FollowUp), text),
+                text => (None, text),
+            };
+            Asked::Send {
+                session: session(id)?,
+                text: prompt(text)?,
+                delivery,
+            }
+        }
+        ["wait", id, rest @ ..] => {
+            let options = Options::of(rest, &["--timeout"], &["--json"])?;
+            let timeout = match options.value("--timeout") {
+                None => WAIT,
+                Some(secs) => secs
+                    .parse()
+                    .ok()
+                    .filter(|secs| (1..=WAIT_MOST).contains(secs))
+                    .map(Duration::from_secs)
+                    .ok_or(format!("--timeout takes seconds, from 1 to {WAIT_MOST}"))?,
+            };
+            Asked::Wait {
+                session: session(id)?,
+                timeout,
+                json: options.has("--json"),
+            }
+        }
+        ["watch"] => Asked::Watch { once: false },
+        ["watch", "--once"] => Asked::Watch { once: true },
+        ["events", id, rest @ ..] => {
+            let options = Options::of(rest, &["--from"], &["--follow", "--json"])?;
+            let from = match options.value("--from") {
+                None => 1,
+                Some(seq) => seq
+                    .parse()
+                    .ok()
+                    .filter(|seq| *seq >= 1)
+                    .ok_or("--from takes the number of an event, from 1")?,
+            };
+            Asked::Events {
+                session: session(id)?,
+                from,
+                follow: options.has("--follow"),
+                json: options.has("--json"),
+            }
+        }
+        ["answer", id, ask, reply @ ..] => Asked::Answer {
+            session: session(id)?,
+            ask: ask.to_string(),
+            reply: reply_of(reply)?,
+        },
+        ["interrupt", id] => Asked::Interrupt {
+            session: session(id)?,
+        },
+        ["end", id] => Asked::End {
+            session: session(id)?,
+        },
+        ["resume", id] => Asked::Resume {
+            session: session(id)?,
+            text: None,
+        },
+        ["resume", id, text @ ..] => Asked::Resume {
+            session: session(id)?,
+            text: Some(prompt(text)?.ok_or(USAGE)?),
+        },
+        ["tui", id, rest @ ..] => Asked::Tui {
+            session: session(id)?,
+            json: Options::of(rest, &[], &["--json"])?.has("--json"),
+        },
+        ["changes", id, rest @ ..] => Asked::Changes {
+            session: session(id)?,
+            json: Options::of(rest, &[], &["--json"])?.has("--json"),
+        },
+        _ => return Err(USAGE.into()),
+    };
+    Ok(asked)
+}
+
+/// The prompt given after a double dash; none when nothing is given, to be
+/// read from standard input.
+fn prompt(words: &[&str]) -> Result<Option<String>, String> {
+    match words {
+        [] => Ok(None),
+        ["--", words @ ..] if !words.is_empty() => Ok(Some(words.join(" "))),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn reply_of(words: &[&str]) -> Result<Option<Reply>, String> {
+    Ok(Some(match words {
+        ["allow"] => Reply::Allow { always: false },
+        ["allow", "--always"] => Reply::Allow { always: true },
+        ["deny"] => Reply::Deny { reason: None },
+        ["deny", "--reason", reason] => Reply::Deny {
+            reason: Some(reason.to_string()),
+        },
+        ["choose", indices @ ..] if !indices.is_empty() => Reply::Chosen {
+            indices: indices
+                .iter()
+                .map(|index| index.parse())
+                .collect::<Result<_, _>>()
+                .map_err(|_| "choose takes the options' numbers, from 0")?,
+        },
+        ["text"] => return Ok(None),
+        ["text", text @ ..] => Reply::Text {
+            text: text.join(" "),
+        },
+        _ => return Err(USAGE.into()),
+    }))
 }
 
 /// What a start that gave `started` prints, as `json` asks.
@@ -293,124 +421,6 @@ fn printed(started: &Started, json: bool) -> String {
     match json {
         true => serde_json::to_string(started).expect("a started session is serializable"),
         false => started.name.clone(),
-    }
-}
-
-/// `adroit session <args>`, linked to `target`. Returns the process exit
-/// code.
-pub fn cli(args: &[String], target: &Target) -> i32 {
-    let forwarded = || {
-        let mut ask = vec!["session".to_string()];
-        ask.extend(args.iter().cloned());
-        ask
-    };
-    match args.split_first() {
-        Some((op, rest)) if op == "explain" => {
-            if !explains(rest) {
-                eprintln!("{EXPLAIN_USAGE}");
-                return 2;
-            }
-            return target.run_command(forwarded(), None);
-        }
-        Some((op, rest)) if op == "start" => {
-            let Some(asked) = parse_start(rest) else {
-                eprintln!("{START_USAGE}");
-                return 2;
-            };
-            return start(asked, forwarded(), target);
-        }
-        _ => {}
-    }
-    let Some((asked, _)) = parse(args) else {
-        eprintln!("{START_USAGE}\n{EXPLAIN_USAGE}\n{USAGE}");
-        return 2;
-    };
-    let acting = target.acting().is_some();
-    if let Asked::Steer { .. } = asked {
-        if acting {
-            eprintln!("adroit: a session cannot answer or stop another");
-            return 1;
-        }
-        // The key comes on standard input: an argument or a variable of a
-        // process is read by others.
-        return match std::io::read_to_string(std::io::stdin()) {
-            Ok(key) => target.run_command(forwarded(), Some(key)),
-            Err(e) => crate::cli::failed(format!("cannot read the key: {e}"), 1),
-        };
-    }
-    if let Asked::Watch { since, once: false } = asked {
-        return watch(since, target);
-    }
-    let mut input = None;
-    let asks = match &asked {
-        Asked::Send { prompt, .. } => Some(prompt),
-        Asked::Resume {
-            from: Some(_),
-            prompt,
-            ..
-        } => Some(prompt),
-        _ => None,
-    };
-    if let Some(prompt) = asks {
-        if acting {
-            eprintln!(
-                "adroit: a session asks another for work with the `request` tool, and tells it what it should know with the `send` tool"
-            );
-            return 1;
-        }
-        if prompt.is_none() {
-            match std::io::read_to_string(std::io::stdin()) {
-                Ok(read) => input = Some(read),
-                Err(e) => return crate::cli::failed(format!("cannot read the prompt: {e}"), 1),
-            }
-        }
-    }
-    target.run_command(forwarded(), input)
-}
-
-/// `adroit session start`: run by the server for a person or a program, or
-/// asked of it as the session this runs in, which then opened it.
-fn start(asked: Start, forwarded: Vec<String>, target: &Target) -> i32 {
-    let input = match &asked.prompt {
-        Some(_) => None,
-        None => {
-            let mut prompt = String::new();
-            if let Err(e) = std::io::stdin().read_to_string(&mut prompt) {
-                return crate::cli::failed(format!("cannot read the prompt: {e}"), 1);
-            }
-            Some(prompt)
-        }
-    };
-    let Some(acting) = target.acting() else {
-        return target.run_command(forwarded, input);
-    };
-    let json = asked.json;
-    let started = std::env::current_dir()
-        .map_err(|e| Failure::Run(e.to_string()))
-        .and_then(|cwd| prepared(asked, input, &cwd))
-        .and_then(|prepared| {
-            let command = delegation::Command::StartSession(delegation::StartSession {
-                prompt: prepared.prompt,
-                dir: Some(prepared.dir),
-                worktree: prepared.asked.worktree,
-                base: prepared.asked.base,
-                agent: prepared.asked.agent,
-                profile: prepared.asked.profile,
-                model: prepared.asked.model,
-                permissions: Some(prepared.asked.permissions),
-                name: prepared.asked.name,
-                background: prepared.asked.background,
-            });
-            crate::cli::block_on(async { acting.ask_for::<Started>(command).await })
-                .map_err(Failure::Run)
-        });
-    match started {
-        Ok(started) => {
-            println!("{}", printed(&started, json));
-            0
-        }
-        Err(Failure::Asked(text)) => crate::cli::failed(text, 2),
-        Err(Failure::Run(text)) => crate::cli::failed(text, 1),
     }
 }
 
@@ -466,76 +476,14 @@ fn prepared(
     Ok(Prepared { asked, dir, prompt })
 }
 
-/// Changes told at once, and where to go on from.
-#[derive(Debug, PartialEq, Deserialize)]
-struct Told {
-    events: Vec<Value>,
-    next: i64,
-    /// Whether changes since were let go of before they were asked for.
-    missed: bool,
-}
-
-/// The lines a watch prints of `told`.
-fn lines(told: &Told) -> Vec<String> {
-    let missed = told
-        .missed
-        .then(|| serde_json::json!({"missed": true, "next": told.next}).to_string());
-    missed
-        .into_iter()
-        .chain(told.events.iter().map(Value::to_string))
-        .collect()
-}
-
-/// Prints each change as it comes, from after `since`, until what reads them
-/// goes. Returns the process exit code.
-fn watch(mut since: Option<i64>, target: &Target) -> i32 {
-    let mut away = false;
-    loop {
-        let mut ask = vec!["session".to_string(), "watch".into(), "--once".into()];
-        if let Some(from) = since {
-            ask.extend(["--since".to_string(), from.to_string()]);
-        }
-        let told = target
-            .ran(ask, None)
-            .map_err(|unanswered| unanswered.text().to_string())
-            .and_then(|ran| match ran.code {
-                0 => serde_json::from_str::<Told>(&ran.stdout).map_err(|e| e.to_string()),
-                _ => Err(ran.stderr),
-            });
-        match told {
-            Ok(told) => {
-                away = false;
-                since = Some(told.next);
-                let mut out = std::io::stdout().lock();
-                for line in lines(&told) {
-                    if writeln!(out, "{line}").is_err() {
-                        return 0;
-                    }
-                }
-                if out.flush().is_err() {
-                    return 0;
-                }
-            }
-            Err(error) => {
-                if !std::mem::replace(&mut away, true) {
-                    eprintln!("adroit: {error}; trying again");
-                }
-                std::thread::sleep(AGAIN);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
-    }
-
-    fn asked(words: &[&str]) -> Option<Asked> {
-        parse(&args(words)).map(|(asked, _)| asked)
     }
 
     #[test]
@@ -721,188 +669,176 @@ mod tests {
     }
 
     #[test]
-    fn each_operation_takes_its_own_options_and_no_other() {
-        assert_eq!(
-            parse(&args(&["list", "--dir", "/src", "--ended", "--json"])),
-            Some((
-                Asked::List {
-                    dir: Some("/src".into()),
-                    ended: true
-                },
-                true
-            ))
-        );
-        assert_eq!(
-            asked(&["show", "wwdc", "--turns", "3"]),
-            Some(Asked::Show {
-                session: "wwdc".into(),
-                turns: 3
-            })
-        );
-        assert_eq!(
-            asked(&["send", "wwdc", "--from", "Famulen", "--", "go", "--json"]),
-            Some(Asked::Send {
-                session: "wwdc".into(),
-                from: "Famulen".into(),
-                prompt: Some("go --json".into())
-            })
-        );
-        assert_eq!(
-            asked(&["wait", "wwdc"]),
-            Some(Asked::Wait {
-                session: "wwdc".into(),
-                timeout: WAIT
-            })
-        );
-        for wrong in [
-            &["list", "wwdc"][..],
-            &["list", "--turns", "1"],
-            &["show"],
-            &["show", "a", "b"],
-            &["show", "a", "--turns", "21"],
-            &["send", "wwdc", "--", "go"],
-            &["send", "--from", "Famulen", "--", "go"],
-            &["wait", "wwdc", "--timeout", "0"],
-            &["wait", "wwdc", "--from", "x"],
-            &["watch", "wwdc"],
-            &["watch", "--since", "-1"],
-            &["answer", "wwdc"],
-            &["interrupt"],
-            &["end", "wwdc", "--allow"],
-            &["resume"],
-            &["resume", "wwdc", "--", "go"],
-            &["open"],
-            &["profiles", "wwdc"],
-        ] {
-            assert_eq!(asked(wrong), None, "{wrong:?}");
-        }
-    }
-
-    #[test]
-    fn a_watch_goes_on_from_the_change_named_until_stopped_unless_asked_once() {
-        assert_eq!(
-            asked(&["watch", "--since", "4"]),
-            Some(Asked::Watch {
-                since: Some(4),
-                once: false
-            })
-        );
-        assert_eq!(
-            asked(&["watch", "--once"]),
-            Some(Asked::Watch {
-                since: None,
-                once: true
-            })
-        );
-    }
-
-    #[test]
-    fn a_session_is_resumed_alone_or_with_a_request_its_sender_names() {
-        let resume = |from: Option<&str>, prompt: Option<&str>| {
-            Some(Asked::Resume {
-                session: "wwdc".into(),
-                from: from.map(String::from),
-                prompt: prompt.map(String::from),
-            })
-        };
-        assert_eq!(asked(&["resume", "wwdc"]), resume(None, None));
-        assert_eq!(
-            asked(&["resume", "wwdc", "--from", "Famulen", "--", "go", "on"]),
-            resume(Some("Famulen"), Some("go on"))
-        );
-        assert_eq!(asked(&["profiles"]), Some(Asked::Profiles));
-        assert_eq!(
-            asked(&["changes", "wwdc"]),
-            Some(Asked::Changes {
-                session: "wwdc".into()
-            })
-        );
-    }
-
-    #[test]
-    fn an_answer_names_its_question_and_gives_one_answer() {
-        let id = MessageId::new();
-        let text = id.to_string();
-        let given = |rest: &[&str]| {
-            let words = [&["answer", "wwdc", "--question", &text][..], rest].concat();
-            match asked(&words) {
-                Some(Asked::Steer {
-                    act: Act::Answer { question, given },
-                    ..
-                }) if question == id => Some(given),
-                _ => None,
-            }
-        };
-        assert_eq!(given(&["--allow"]), Some(Given::Allow));
-        assert_eq!(
-            given(&["--deny", "--reason", "not now"]),
-            Some(Given::Deny {
-                reason: Some("not now".into())
-            })
-        );
-        assert_eq!(
-            given(&["--reply", "Red", "--reply", "--big"]),
-            Some(Given::Replies(vec!["Red".into(), "--big".into()]))
-        );
-        for wrong in [
-            &[][..],
-            &["--allow", "--deny"],
-            &["--allow", "--reason", "x"],
-            &["--allow", "--reply", "x"],
-            &["--deny", "--reply", "x"],
-            &["--reason", "x"],
-        ] {
-            assert_eq!(given(wrong), None, "{wrong:?}");
-        }
-        assert_eq!(asked(&["answer", "wwdc", "--allow"]), None);
-        assert_eq!(
-            asked(&["answer", "wwdc", "--question", "x", "--allow"]),
-            None
-        );
-    }
-
-    #[test]
-    fn a_session_is_explained_by_the_server_by_its_name() {
-        assert!(explains(&args(&["wwdc"])));
-        assert!(explains(&args(&["wwdc", "--json"])));
-        assert!(explains(&args(&["--json", "wwdc"])));
-        assert!(!explains(&args(&[])));
-        assert!(!explains(&args(&[
-            "--file",
-            "screen.txt",
+    fn a_start_from_outside_a_session_takes_what_a_driven_session_is_started_with() {
+        let start = parse_start(&args(&[
             "--agent",
-            "claude"
-        ])));
-        assert!(!explains(&args(&["a", "b"])));
+            "claude",
+            "--permission-mode",
+            "acceptEdits",
+            "--id",
+            "s9",
+            "--",
+            "go",
+        ]))
+        .unwrap();
+        assert_eq!(start.permission_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(start.id.as_deref(), Some("s9"));
+        assert_eq!(start.misplaced(false), None);
+        assert_eq!(
+            start.misplaced(true),
+            Some("--permission-mode is taken only by a start asked outside a session".into())
+        );
+        let worktree = parse_start(&args(&["--worktree", "--", "go"])).unwrap();
+        assert_eq!(worktree.misplaced(true), None);
+        assert_eq!(
+            worktree.misplaced(false),
+            Some("--worktree is taken only by a start one session asks for another".into())
+        );
+        assert_eq!(parse_start(&args(&["--id", "a/b"])), None);
+    }
+
+    fn asked(words: &[&str]) -> Result<Asked, String> {
+        parse(&args(words))
     }
 
     #[test]
-    fn only_a_wait_waits() {
+    fn each_command_takes_its_own_options_once_and_no_other() {
         assert_eq!(
-            waits_for(&args(&["session", "wait", "a", "--timeout", "5"])),
-            Some(Duration::from_secs(5))
+            asked(&["list", "--json", "--dir", "/src", "--ended"]),
+            Ok(Asked::List {
+                dir: Some("/src".into()),
+                ended: true,
+                json: true,
+            })
         );
         assert_eq!(
-            waits_for(&args(&["session", "watch", "--once"])),
-            Some(PATIENCE)
+            asked(&["show", "api", "--turns", "3"]),
+            Ok(Asked::Show {
+                session: "api".into(),
+                turns: 3,
+                json: false,
+            })
         );
-        assert_eq!(waits_for(&args(&["session", "show", "a"])), None);
-        assert_eq!(waits_for(&args(&["terminal", "wait", "a"])), None);
+        assert_eq!(
+            asked(&["wait", "api", "--json"]),
+            Ok(Asked::Wait {
+                session: "api".into(),
+                timeout: WAIT,
+                json: true,
+            })
+        );
+        assert_eq!(
+            asked(&["events", "s", "--from", "40", "--follow"]),
+            Ok(Asked::Events {
+                session: "s".into(),
+                from: 40,
+                follow: true,
+                json: false,
+            })
+        );
+        assert_eq!(
+            asked(&["list", "--json", "--json"]),
+            Err("--json is given once".into())
+        );
+        for wrong in [
+            &["list", "--turns", "2"][..],
+            &["show"],
+            &["show", "--json"],
+            &["show", "api", "--turns", "0"],
+            &["wait", "api", "--timeout", "0"],
+            &["watch", "--since", "3"],
+            &["events", "s", "--from", "0"],
+            &["interrupt", "a", "b"],
+            &["tui", "s", "--follow"],
+            &["window"],
+        ] {
+            assert!(asked(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]
-    fn a_watch_says_what_it_missed_before_the_changes_it_was_told() {
-        let told = Told {
-            events: vec![serde_json::json!({"seq": 5, "state": "idle"})],
-            next: 5,
-            missed: true,
+    fn a_prompt_is_given_after_a_double_dash_or_read_from_standard_input() {
+        assert_eq!(
+            asked(&["send", "s", "--steer", "--", "and", "the", "docs"]),
+            Ok(Asked::Send {
+                session: "s".into(),
+                text: Some("and the docs".into()),
+                delivery: Some(Delivery::Steer),
+            })
+        );
+        assert_eq!(
+            asked(&["send", "s"]),
+            Ok(Asked::Send {
+                session: "s".into(),
+                text: None,
+                delivery: None,
+            })
+        );
+        assert!(asked(&["send", "s", "loose"]).is_err());
+        assert!(asked(&["send", "s", "--"]).is_err());
+        assert_eq!(
+            asked(&["resume", "s", "--", "go", "on"]),
+            Ok(Asked::Resume {
+                session: "s".into(),
+                text: Some("go on".into()),
+            })
+        );
+        assert_eq!(
+            asked(&["resume", "s"]),
+            Ok(Asked::Resume {
+                session: "s".into(),
+                text: None,
+            })
+        );
+        assert!(asked(&["resume", "s", "--"]).is_err());
+    }
+
+    #[test]
+    fn an_answer_is_written_as_the_reply_it_gives() {
+        let answer = |words: &[&str]| match asked(words) {
+            Ok(Asked::Answer { reply, .. }) => Ok(reply),
+            other => Err(format!("{other:?}")),
         };
         assert_eq!(
-            lines(&told),
-            vec![
-                r#"{"missed":true,"next":5}"#.to_string(),
-                r#"{"seq":5,"state":"idle"}"#.to_string(),
-            ]
+            answer(&["answer", "s", "a1", "allow", "--always"]),
+            Ok(Some(Reply::Allow { always: true }))
         );
+        assert_eq!(
+            answer(&["answer", "s", "a1", "deny", "--reason", "not now"]),
+            Ok(Some(Reply::Deny {
+                reason: Some("not now".into())
+            }))
+        );
+        assert_eq!(
+            answer(&["answer", "s", "a2", "choose", "0", "2"]),
+            Ok(Some(Reply::Chosen {
+                indices: vec![0, 2]
+            }))
+        );
+        assert_eq!(answer(&["answer", "s", "a3", "text"]), Ok(None));
+        assert!(answer(&["answer", "s", "a2", "choose", "one"]).is_err());
+        assert!(answer(&["answer", "s", "a2"]).is_err());
+    }
+
+    #[test]
+    fn what_only_a_session_on_a_screen_could_do_is_refused_with_what_to_do_instead() {
+        for gone in ["open", "explain", "profiles"] {
+            let Ok(Asked::Gone(why)) = asked(&[gone, "api"]) else {
+                panic!("{gone} is not refused");
+            };
+            assert!(why.contains("adroit session"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_session_may_look_at_another_but_not_steer_it() {
+        let refused = |words: &[&str]| asked(words).unwrap().refused_to_a_session().is_some();
+        assert!(refused(&["send", "s", "--", "go"]));
+        assert!(refused(&["answer", "s", "a1", "allow"]));
+        assert!(refused(&["end", "s"]));
+        assert!(refused(&["resume", "s", "--", "go"]));
+        assert!(!refused(&["resume", "s"]));
+        assert!(!refused(&["wait", "s"]));
+        assert!(!refused(&["list"]));
     }
 }

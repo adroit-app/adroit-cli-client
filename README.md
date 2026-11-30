@@ -7,7 +7,7 @@ installs no server, so a laptop that drives servers elsewhere needs only this.
 
 ```sh
 # The server on this machine is used unless another environment is named.
-adroit session start --dir ~/src/api -- "find why the login test is flaky"
+adroit session start --agent codex --dir ~/src/api -- "find why the login test is flaky"
 adroit session list
 adroit terminal start --program command -- make test
 
@@ -23,19 +23,28 @@ adroit env list
 adroit env forget work
 ```
 
-A session can also be driven through its agent's own protocol, event by event:
+A session runs its agent through the agent's own protocol, and is named by
+its id, its code, or a name no other session has:
 
 ```sh
-id=$(adroit drive start --agent codex --dir ~/src/api --model gpt-5.5 --name api)
-# --permission-mode acceptEdits starts Claude Code in its own mode; other agents refuse one
-adroit drive list                       # id, agent, idle/working/waiting/stopped, last event, folder, name
-adroit drive send "$id" -- "find why the login test is flaky"
-adroit drive events "$id" --from 1      # what it logged; --follow for what comes next, --json for one event per line
-adroit drive answer "$id" a1 choose 1   # allow [--always], deny, text …
-adroit drive interrupt "$id"
-adroit drive tui "$id"                  # the command that opens it in Codex's own TUI
-adroit drive stop "$id"
+adroit session start --agent claude --dir ~/src/api --name api --permission-mode acceptEdits -- "fix the flaky test"
+adroit session list                     # id, code, agent, idle/working/waiting/stopped, last event, folder, name
+adroit session show api --turns 2       # how it stands, and what its last turns said
+adroit session wait api --timeout 600   # until its turn ends or it asks something; exits 3 if it still works
+adroit session send api --follow-up -- "and the docs"
+adroit session events api --from 1      # what it logged; --follow for what comes next, --json for one event per line
+adroit session answer api a1 choose 1   # allow [--always], deny [--reason …], text …
+adroit session watch                    # each session as JSON, as listed and then as it changes
+adroit session changes api              # the files its tools changed
+adroit session interrupt api
+adroit session tui api                  # the command that opens it in its agent's own TUI
+adroit session end api
+adroit session resume api -- "go on"    # its agent again, on its conversation
 ```
+
+From inside a session, `adroit session start` asks that session's server to
+open the new one beside it, and also takes `--worktree`, `--background`,
+`--permissions` and `--profile`.
 
 A command that changes something is asked under an ID. One whose answer was
 lost exits with status 6 and is never asked again: check what came of it

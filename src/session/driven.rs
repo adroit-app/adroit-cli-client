@@ -1,237 +1,240 @@
 //! Sessions driven through their agents' own protocols, on a link's
-//! `session/<id>` stream: started, prompted, interrupted, answered, followed
-//! event by event, and opened in the agent's own TUI.
+//! `sessions` stream and each one's `session/<id>` stream: listed, found,
+//! started, prompted, interrupted, answered, waited for, followed event by
+//! event, and opened in the agent's own TUI.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use adroit_link::{Connection as Link, Stream};
-use adroit_model::Agent;
 use adroit_protocol::{
-    Content, Delivery, EventKind, Question, Reply, Role, SessionEvent, SessionReply,
-    SessionRequest, SessionSummary, SessionsReply,
+    Content, EventKind, Question, Role, SessionEvent, SessionReply, SessionRequest, SessionSummary,
+    SessionsReply,
 };
 
 use crate::work::{Unanswered, random_id};
 
-pub mod command;
-
-pub const USAGE: &str = "usage: adroit [--env <name>] drive start --agent codex|claude|pi|opencode --dir <dir> [--model <model>] [--resume <conversation>] [--name <name>] [--permission-mode <mode>] [--id <id>]
-       adroit [--env <name>] drive list [--json]
-       adroit [--env <name>] drive send <id> [--steer|--follow-up] [-- <prompt>…]
-       adroit [--env <name>] drive interrupt <id>
-       adroit [--env <name>] drive answer <id> <ask> allow [--always] | deny [--reason <text>] | choose <n>… | text [<text>…]
-       adroit [--env <name>] drive events <id> [--from <seq>] [--follow] [--json]
-       adroit [--env <name>] drive tui <id> [--json]
-       adroit [--env <name>] drive stop <id>";
-
 /// How long the server is given to answer a request.
 const ANSWERS_IN: Duration = Duration::from_secs(30);
-
-/// What `adroit drive` was asked to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Asked {
-    Start {
-        session: Option<String>,
-        agent: Agent,
-        dir: String,
-        model: Option<String>,
-        resume: Option<String>,
-        name: Option<String>,
-        permission_mode: Option<String>,
-    },
-    /// Every session the server drives.
-    List {
-        json: bool,
-    },
-    /// A prompt; read from standard input when none is given.
-    Send {
-        session: String,
-        text: Option<String>,
-        delivery: Option<Delivery>,
-    },
-    Interrupt {
-        session: String,
-    },
-    /// An answer; a text one is read from standard input when none is given.
-    Answer {
-        session: String,
-        ask: String,
-        reply: Option<Reply>,
-    },
-    /// What the log holds from `from` on; with `follow`, then each event as
-    /// it happens.
-    Events {
-        session: String,
-        from: u64,
-        follow: bool,
-        json: bool,
-    },
-    Tui {
-        session: String,
-        json: bool,
-    },
-    Stop {
-        session: String,
-    },
-}
+/// How long a session standing idle may take to begin the turn it was just
+/// asked for: until then, standing idle does not say that turn has ended.
+const TAKES_UP: Duration = Duration::from_secs(10);
 
 /// Whether `id` names a session's stream: not empty, and no `/` in it.
 pub fn is_session(id: &str) -> bool {
     !id.is_empty() && !id.contains('/')
 }
 
-fn agent_named(name: &str) -> Option<Agent> {
-    Agent::ALL.into_iter().find(|agent| agent.key() == name)
+/// How a session stands, as its listing says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stands {
+    /// Its driver ended; a start brings it back.
+    Stopped,
+    /// Its agent asks something and waits for the answer.
+    Waiting,
+    Working,
+    Idle,
 }
 
-/// What `args`, the words after `adroit drive`, ask; why not, when they ask
-/// nothing it does.
-pub fn parse(args: &[String]) -> Result<Asked, String> {
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let session = |id: &str| {
-        is_session(id)
-            .then(|| id.to_string())
-            .ok_or_else(|| format!("{id:?} names no session: an id has no `/`"))
-    };
-    let asked = match words.as_slice() {
-        ["start", rest @ ..] => start(rest)?,
-        ["list"] => Asked::List { json: false },
-        ["list", "--json"] => Asked::List { json: true },
-        ["send", id, rest @ ..] => {
-            let (delivery, text) = match rest {
-                ["--steer", text @ ..] => (Some(Delivery::Steer), text),
-                ["--follow-up", text @ ..] => (Some(Delivery::FollowUp), text),
-                text => (None, text),
-            };
-            let text = match text {
-                [] => None,
-                ["--", words @ ..] if !words.is_empty() => Some(words.join(" ")),
-                _ => return Err(USAGE.into()),
-            };
-            Asked::Send {
-                session: session(id)?,
-                text,
-                delivery,
-            }
+impl Stands {
+    pub fn word(self) -> &'static str {
+        match self {
+            Stands::Stopped => "stopped",
+            Stands::Waiting => "waiting",
+            Stands::Working => "working",
+            Stands::Idle => "idle",
         }
-        ["interrupt", id] => Asked::Interrupt {
-            session: session(id)?,
-        },
-        ["answer", id, ask, reply @ ..] => Asked::Answer {
-            session: session(id)?,
-            ask: ask.to_string(),
-            reply: reply_of(reply)?,
-        },
-        ["events", id, rest @ ..] => {
-            let (mut from, mut follow, mut json) = (1, false, false);
-            let mut rest = rest;
-            loop {
-                rest = match rest {
-                    [] => break,
-                    ["--json", more @ ..] => {
-                        json = true;
-                        more
-                    }
-                    ["--follow", more @ ..] => {
-                        follow = true;
-                        more
-                    }
-                    ["--from", seq, more @ ..] => {
-                        from = seq
-                            .parse()
-                            .ok()
-                            .filter(|seq| *seq >= 1)
-                            .ok_or("--from takes the number of an event, from 1")?;
-                        more
-                    }
-                    _ => return Err(USAGE.into()),
-                };
-            }
-            Asked::Events {
-                session: session(id)?,
-                from,
-                follow,
-                json,
-            }
-        }
-        ["tui", id] => Asked::Tui {
-            session: session(id)?,
-            json: false,
-        },
-        ["tui", id, "--json"] => Asked::Tui {
-            session: session(id)?,
-            json: true,
-        },
-        ["stop", id] => Asked::Stop {
-            session: session(id)?,
-        },
-        _ => return Err(USAGE.into()),
-    };
-    Ok(asked)
+    }
 }
 
-fn start(mut rest: &[&str]) -> Result<Asked, String> {
-    let (mut session, mut agent, mut dir) = (None, None, None);
-    let (mut model, mut resume, mut name, mut permission_mode) = (None, None, None, None);
-    while let [flag, value, more @ ..] = rest {
-        let slot = match *flag {
-            "--id" => &mut session,
-            "--agent" => &mut agent,
-            "--dir" => &mut dir,
-            "--model" => &mut model,
-            "--resume" => &mut resume,
-            "--name" => &mut name,
-            "--permission-mode" => &mut permission_mode,
-            _ => return Err(USAGE.into()),
-        };
-        if slot.replace(value.to_string()).is_some() {
-            return Err(format!("{flag} is given once"));
+pub fn stands(session: &SessionSummary) -> Stands {
+    match (session.running, session.waiting, session.working) {
+        (false, _, _) => Stands::Stopped,
+        (true, true, _) => Stands::Waiting,
+        (true, false, true) => Stands::Working,
+        (true, false, false) => Stands::Idle,
+    }
+}
+
+/// The session `word` names among `sessions`: by its id, by its code, or by
+/// a name no other has.
+pub fn found<'a>(sessions: &'a [SessionSummary], word: &str) -> Result<&'a SessionSummary, String> {
+    let by_id = sessions.iter().find(|session| session.id == word);
+    let by_code = || {
+        sessions
+            .iter()
+            .find(|session| session.code.as_deref() == Some(word))
+    };
+    if let Some(session) = by_id.or_else(by_code) {
+        return Ok(session);
+    }
+    let named: Vec<_> = sessions
+        .iter()
+        .filter(|session| session.name.as_deref() == Some(word))
+        .collect();
+    match named.as_slice() {
+        [session] => Ok(session),
+        [] => Err(format!("no session is named {word}")),
+        _ => Err(format!(
+            "{} sessions are named {word}: name one by its id or its code",
+            named.len()
+        )),
+    }
+}
+
+/// The session `word` names on the server behind `link`.
+pub async fn session_of(link: &Link, word: &str) -> Result<SessionSummary, Unanswered> {
+    let sessions = listed(link).await?;
+    found(&sessions, word).cloned().map_err(Unanswered::Failed)
+}
+
+/// What the session's log holds now, as replies about it.
+pub async fn logged(link: &Link, session: &str) -> Result<Vec<SessionReply>, Unanswered> {
+    let mut log = Vec::new();
+    follow(link, session, 1, false, |reply| {
+        if !matches!(reply, SessionReply::CaughtUp { .. }) {
+            log.push(reply.clone());
         }
-        rest = more;
-    }
-    if !rest.is_empty() {
-        return Err(USAGE.into());
-    }
-    let agent = agent.ok_or("--agent names the agent the session runs")?;
-    let agent = agent_named(&agent).ok_or_else(|| {
-        format!("no agent is named {agent:?}: it is one of codex, claude, pi, opencode")
-    })?;
-    if let Some(id) = session.as_deref().filter(|id| !is_session(id)) {
-        return Err(format!("{id:?} names no session: an id has no `/`"));
-    }
-    Ok(Asked::Start {
-        session,
-        agent,
-        dir: dir.ok_or("--dir names the folder the session works in")?,
-        model,
-        resume,
-        name,
-        permission_mode,
+        true
     })
+    .await?;
+    Ok(log)
 }
 
-fn reply_of(words: &[&str]) -> Result<Option<Reply>, String> {
-    Ok(Some(match words {
-        ["allow"] => Reply::Allow { always: false },
-        ["allow", "--always"] => Reply::Allow { always: true },
-        ["deny"] => Reply::Deny { reason: None },
-        ["deny", "--reason", reason] => Reply::Deny {
-            reason: Some(reason.to_string()),
-        },
-        ["choose", indices @ ..] if !indices.is_empty() => Reply::Chosen {
-            indices: indices
-                .iter()
-                .map(|index| index.parse())
-                .collect::<Result<_, _>>()
-                .map_err(|_| "choose takes the options' numbers, from 0")?,
-        },
-        ["text"] => return Ok(None),
-        ["text", text @ ..] => Reply::Text {
-            text: text.join(" "),
-        },
-        _ => return Err(USAGE.into()),
-    }))
+/// The part of `log` that tells its last `turns` turns: from where the
+/// earliest of them started, or all of it when it holds fewer.
+pub fn last_turns(log: &[SessionReply], turns: usize) -> &[SessionReply] {
+    let starts: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, reply)| {
+            matches!(
+                reply,
+                SessionReply::Event(SessionEvent {
+                    kind: EventKind::TurnStarted { .. },
+                    ..
+                })
+            )
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let from = match starts.len().checked_sub(turns) {
+        Some(earliest) => starts.get(earliest).copied().unwrap_or(log.len()),
+        None => 0,
+    };
+    &log[from..]
+}
+
+/// Every file `log` says a tool changed, once each, in the order first changed.
+pub fn changed(log: &[SessionReply]) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for reply in log {
+        if let SessionReply::Event(SessionEvent {
+            kind: EventKind::ToolFinished { diffs, .. },
+            ..
+        }) = reply
+        {
+            for diff in diffs {
+                if !paths.contains(&diff.path) {
+                    paths.push(diff.path.clone());
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// How a wait stands once `kind` happened: settled when a turn ends or the
+/// agent asks something.
+fn settles(kind: &EventKind) -> Option<Stands> {
+    match kind {
+        EventKind::TurnEnded { .. }
+        | EventKind::TurnInterrupted { .. }
+        | EventKind::TurnFailed { .. } => Some(Stands::Idle),
+        EventKind::Asked { .. } => Some(Stands::Waiting),
+        _ => None,
+    }
+}
+
+/// How `session` stands once its turn has ended or its agent asks
+/// something, or `Working` when it still works after `timeout`. A session
+/// idle as listed is given a moment to begin the turn it was just asked for.
+pub async fn waited(
+    link: &Link,
+    session: &SessionSummary,
+    timeout: Duration,
+) -> Result<Stands, Unanswered> {
+    let now = tokio::time::Instant::now();
+    let deadline = now + timeout;
+    let mut working = match stands(session) {
+        Stands::Stopped => return Ok(Stands::Stopped),
+        Stands::Waiting => return Ok(Stands::Waiting),
+        Stands::Working => true,
+        Stands::Idle => false,
+    };
+    let mut stream = open(link, &session.id)?;
+    let subscribe = serde_json::to_vec(&SessionRequest::Subscribe {
+        from: session.last + 1,
+    })
+    .map_err(|e| Unanswered::Failed(e.to_string()))?;
+    stream.send(subscribe).await.map_err(sent)?;
+    loop {
+        let limit = match working {
+            true => deadline,
+            false => deadline.min(now + TAKES_UP),
+        };
+        let Ok(message) = tokio::time::timeout_at(limit, stream.recv()).await else {
+            return Ok(match working {
+                true => Stands::Working,
+                false => Stands::Idle,
+            });
+        };
+        let Some(message) = message.map_err(sent)? else {
+            return Err(Unanswered::Failed(
+                "the server ended the session's stream".into(),
+            ));
+        };
+        if let Ok(SessionReply::Event(event)) = serde_json::from_slice(&message) {
+            if let EventKind::TurnStarted { .. } = event.kind {
+                working = true;
+            } else if let Some(settled) = settles(&event.kind) {
+                return Ok(settled);
+            }
+        }
+    }
+}
+
+/// Each session the server behind `link` drives handed to `each`, as it is
+/// listed first and then as it changes, until the server ends the stream or
+/// `each` says to stop; with `once`, only as listed first.
+pub async fn watched(
+    link: &Link,
+    once: bool,
+    mut each: impl FnMut(&SessionSummary) -> bool,
+) -> Result<(), Unanswered> {
+    let mut stream = link
+        .open("sessions")
+        .map_err(|e| Unanswered::Failed(format!("the server took no sessions stream: {e}")))?;
+    while let Some(message) = stream.recv().await.map_err(sent)? {
+        match serde_json::from_slice(&message) {
+            Ok(SessionsReply::Listed { sessions }) => {
+                if !sessions.iter().all(&mut each) || once {
+                    stream.finish();
+                    return Ok(());
+                }
+            }
+            Ok(SessionsReply::Changed { session }) => {
+                if !each(&session) {
+                    stream.finish();
+                    return Ok(());
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    Err(Unanswered::Failed(
+        "the server ended the sessions stream".into(),
+    ))
 }
 
 /// A new session's id, when none is named.
@@ -321,13 +324,13 @@ pub async fn request(
 
 /// Each reply about the session's log from `from` on handed to `each`, up to
 /// where the log has caught up; with `keep`, then each event as it happens,
-/// until the server ends the stream.
+/// until the server ends the stream or `each` says to stop.
 pub async fn follow(
     link: &Link,
     session: &str,
     from: u64,
     keep: bool,
-    mut each: impl FnMut(&SessionReply),
+    mut each: impl FnMut(&SessionReply) -> bool,
 ) -> Result<(), Unanswered> {
     let mut stream = open(link, session)?;
     let subscribe = serde_json::to_vec(&SessionRequest::Subscribe { from })
@@ -342,8 +345,7 @@ pub async fn follow(
             ) => reply,
             _ => continue,
         };
-        each(&reply);
-        if !keep && matches!(reply, SessionReply::CaughtUp { .. }) {
+        if !each(&reply) || (!keep && matches!(reply, SessionReply::CaughtUp { .. })) {
             break;
         }
     }
@@ -377,21 +379,21 @@ pub async fn listed(link: &Link) -> Result<Vec<SessionSummary>, Unanswered> {
     sessions
 }
 
-/// `sessions` as lines a person reads: each one's id, agent, how it stands,
-/// the number of its last event, its folder and its name.
+/// `sessions` as lines a person reads: each one's id, its code (`-` until the
+/// server gives it one), agent, how it stands, the number of its last event,
+/// its folder and its name.
 pub fn rows(sessions: &[SessionSummary]) -> String {
     sessions
         .iter()
         .map(|session| {
-            let stands = match (session.running, session.waiting, session.working) {
-                (false, _, _) => "stopped",
-                (true, true, _) => "waiting",
-                (true, false, true) => "working",
-                (true, false, false) => "idle",
-            };
             let mut row = format!(
-                "{}\t{}\t{stands}\t{}\t{}",
-                session.id, session.agent, session.last, session.dir
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                session.id,
+                session.code.as_deref().unwrap_or("-"),
+                session.agent,
+                stands(session).word(),
+                session.last,
+                session.dir
             );
             if let Some(name) = &session.name {
                 row.push('\t');
@@ -551,25 +553,34 @@ pub fn shell_words(command: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use adroit_protocol::FileDiff;
+
     use super::*;
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
     }
 
-    #[test]
-    fn each_session_is_listed_on_a_line_with_how_it_stands() {
-        let session = |id: &str, running, working, waiting, name: Option<&str>| SessionSummary {
+    fn summary(id: &str, code: Option<&str>, name: Option<&str>) -> SessionSummary {
+        SessionSummary {
             id: id.into(),
             agent: "codex".into(),
             dir: "/w".into(),
             name: name.map(Into::into),
-            conversation: None,
+            code: code.map(Into::into),
+            running: true,
+            last: 9,
+            ..SessionSummary::default()
+        }
+    }
+
+    #[test]
+    fn each_session_is_listed_on_a_line_with_its_code_and_how_it_stands() {
+        let session = |id, running, working, waiting, name| SessionSummary {
             running,
             working,
             waiting,
-            last: 9,
-            ..SessionSummary::default()
+            ..summary(id, (id == "a").then_some("k7f3"), name)
         };
         assert_eq!(
             rows(&[
@@ -578,125 +589,96 @@ mod tests {
                 session("c", true, false, false, None),
                 session("d", false, false, false, None),
             ]),
-            "a\tcodex\twaiting\t9\t/w\tapi\nb\tcodex\tworking\t9\t/w\nc\tcodex\tidle\t9\t/w\nd\tcodex\tstopped\t9\t/w"
+            "a\tk7f3\tcodex\twaiting\t9\t/w\tapi\nb\t-\tcodex\tworking\t9\t/w\nc\t-\tcodex\tidle\t9\t/w\nd\t-\tcodex\tstopped\t9\t/w"
         );
     }
 
     #[test]
-    fn a_start_names_its_agent_and_folder() {
+    fn a_session_is_found_by_its_id_its_code_or_a_name_no_other_has() {
+        let sessions = [
+            summary("s1", Some("k7f3"), Some("api")),
+            summary("s2", Some("s1x"), Some("web")),
+            summary("s3", None, Some("web")),
+        ];
+        let id = |word| found(&sessions, word).map(|session| session.id.as_str());
+        assert_eq!(id("s2"), Ok("s2"));
+        assert_eq!(id("k7f3"), Ok("s1"));
+        assert_eq!(id("api"), Ok("s1"));
         assert_eq!(
-            parse(&args(&[
-                "start", "--agent", "codex", "--dir", "/w", "--model", "gpt-5.5", "--name", "api"
-            ])),
-            Ok(Asked::Start {
-                session: None,
-                agent: Agent::Codex,
-                dir: "/w".into(),
-                model: Some("gpt-5.5".into()),
-                resume: None,
-                name: Some("api".into()),
-                permission_mode: None,
-            })
+            id("web"),
+            Err("2 sessions are named web: name one by its id or its code".into())
         );
-        assert_eq!(
-            parse(&args(&[
-                "start",
-                "--agent",
-                "claude",
-                "--dir",
-                "/w",
-                "--permission-mode",
-                "acceptEdits"
-            ])),
-            Ok(Asked::Start {
-                session: None,
-                agent: Agent::Claude,
-                dir: "/w".into(),
-                model: None,
-                resume: None,
-                name: None,
-                permission_mode: Some("acceptEdits".into()),
-            })
-        );
-        assert!(parse(&args(&["start", "--dir", "/w"])).is_err());
-        assert!(parse(&args(&["start", "--agent", "codex"])).is_err());
-        assert!(parse(&args(&["start", "--agent", "gemini", "--dir", "/w"])).is_err());
-        assert!(
-            parse(&args(&[
-                "start", "--agent", "pi", "--agent", "pi", "--dir", "/w"
-            ]))
-            .is_err()
-        );
-        assert!(
-            parse(&args(&[
-                "start", "--agent", "pi", "--dir", "/w", "--id", "a/b"
-            ]))
-            .is_err()
-        );
+        assert_eq!(id("cli"), Err("no session is named cli".into()));
+    }
+
+    fn event(seq: u64, kind: EventKind) -> SessionReply {
+        SessionReply::Event(SessionEvent { seq, at: 0, kind })
+    }
+
+    fn turn(seq: u64) -> SessionReply {
+        event(
+            seq,
+            EventKind::TurnStarted {
+                turn: format!("t{seq}"),
+            },
+        )
     }
 
     #[test]
-    fn a_prompt_is_given_after_a_double_dash_or_read_from_standard_input() {
-        assert_eq!(
-            parse(&args(&["send", "s", "--steer", "--", "and", "the", "docs"])),
-            Ok(Asked::Send {
-                session: "s".into(),
-                text: Some("and the docs".into()),
-                delivery: Some(Delivery::Steer),
-            })
-        );
-        assert_eq!(
-            parse(&args(&["send", "s"])),
-            Ok(Asked::Send {
-                session: "s".into(),
-                text: None,
-                delivery: None,
-            })
-        );
-        assert!(parse(&args(&["send", "s", "loose"])).is_err());
-        assert!(parse(&args(&["send", "s", "--"])).is_err());
+    fn the_last_turns_are_told_from_where_the_earliest_of_them_started() {
+        let log = [
+            SessionReply::Truncated { first: 3 },
+            turn(3),
+            turn(4),
+            turn(5),
+        ];
+        assert_eq!(last_turns(&log, 1), &log[3..]);
+        assert_eq!(last_turns(&log, 2), &log[2..]);
+        assert_eq!(last_turns(&log, 9), &log[..]);
+        assert!(last_turns(&log, 0).is_empty());
     }
 
     #[test]
-    fn an_answer_is_written_as_the_reply_it_gives() {
-        let answer = |words: &[&str]| match parse(&args(words)) {
-            Ok(Asked::Answer { reply, .. }) => Ok(reply),
-            other => Err(format!("{other:?}")),
+    fn the_files_a_session_changed_are_told_once_each() {
+        let finished = |seq, paths: &[&str]| {
+            event(
+                seq,
+                EventKind::ToolFinished {
+                    tool: "edit".into(),
+                    output: String::new(),
+                    failed: false,
+                    diffs: paths
+                        .iter()
+                        .map(|path| FileDiff {
+                            path: path.to_string(),
+                            patch: String::new(),
+                            created: false,
+                            deleted: false,
+                        })
+                        .collect(),
+                },
+            )
         };
-        assert_eq!(
-            answer(&["answer", "s", "a1", "allow", "--always"]),
-            Ok(Some(Reply::Allow { always: true }))
-        );
-        assert_eq!(
-            answer(&["answer", "s", "a1", "deny", "--reason", "not now"]),
-            Ok(Some(Reply::Deny {
-                reason: Some("not now".into())
-            }))
-        );
-        assert_eq!(
-            answer(&["answer", "s", "a2", "choose", "0", "2"]),
-            Ok(Some(Reply::Chosen {
-                indices: vec![0, 2]
-            }))
-        );
-        assert_eq!(answer(&["answer", "s", "a3", "text"]), Ok(None));
-        assert!(answer(&["answer", "s", "a2", "choose", "one"]).is_err());
-        assert!(answer(&["answer", "s", "a2"]).is_err());
+        let log = [
+            finished(1, &["src/a.rs", "src/b.rs"]),
+            turn(2),
+            finished(3, &["src/a.rs", "README.md"]),
+        ];
+        assert_eq!(changed(&log), ["src/a.rs", "src/b.rs", "README.md"]);
     }
 
     #[test]
-    fn events_are_followed_from_a_number_of_the_log() {
-        assert_eq!(
-            parse(&args(&["events", "s", "--from", "40", "--json"])),
-            Ok(Asked::Events {
-                session: "s".into(),
-                from: 40,
-                follow: false,
-                json: true,
-            })
-        );
-        assert!(parse(&args(&["events", "s", "--from", "0"])).is_err());
-        assert!(parse(&args(&["events", "s", "--from"])).is_err());
+    fn a_wait_settles_once_a_turn_ends_or_the_agent_asks() {
+        let ended = EventKind::TurnInterrupted { turn: "t".into() };
+        assert_eq!(settles(&ended), Some(Stands::Idle));
+        let asked = EventKind::Asked {
+            ask: "a1".into(),
+            question: Question::Input {
+                prompt: "Which?".into(),
+            },
+        };
+        assert_eq!(settles(&asked), Some(Stands::Waiting));
+        assert_eq!(settles(&EventKind::TurnStarted { turn: "t".into() }), None);
     }
 
     #[test]
@@ -709,10 +691,6 @@ mod tests {
             shell_words(&args(&["/Program Files/pi", "it's", ""])),
             r"'/Program Files/pi' 'it'\''s' ''"
         );
-    }
-
-    fn event(seq: u64, kind: EventKind) -> SessionReply {
-        SessionReply::Event(SessionEvent { seq, at: 0, kind })
     }
 
     #[test]

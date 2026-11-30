@@ -72,9 +72,8 @@ Scoped Commits:
 | Scope | Covers |
 | --- | --- |
 | `cli` | `src/main.rs`, what is asked and how it is told |
-| `session` | `adroit session …` |
+| `session` | `adroit session …`, sessions driven through their agents' protocols on the `sessions` and `session/<id>` streams |
 | `terminal` | `adroit terminal …` |
-| `drive` | `adroit drive …`, sessions driven through their agents' protocols on their session streams |
 | `env` | `adroit env …`, environments, the client's key and linking to a server |
 | `work` | the work host's conversation over a link |
 | `tests` | `tests/` |

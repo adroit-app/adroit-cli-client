@@ -3,7 +3,6 @@
 
 pub mod cli;
 pub mod delegation;
-pub mod drive;
 pub mod env;
 pub mod session;
 pub mod terminal;
