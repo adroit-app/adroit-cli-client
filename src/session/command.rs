@@ -13,7 +13,7 @@ use super::driven::{
     Stands, Teller, changed, follow, last_turns, listed, logged, new_session, request, rows,
     session_of, shell_words, stands, waited, watched,
 };
-use super::{Asked, Failure, Start, parse, prepared, printed};
+use super::{Asked, Failure, Start, parse, permissions, prepared, printed};
 use crate::cli::{Target, block_on, failed};
 use crate::delegation::{self, Acting, Started};
 use crate::work::Unanswered;
@@ -118,7 +118,7 @@ fn after(context: &str, unanswered: Unanswered) -> Unanswered {
 /// `adroit session start` asked of the server: a session driven by its
 /// agent's protocol, started and then given its prompt.
 fn started(start: Start, target: &Target) -> Result<Said, Unanswered> {
-    let prompt = match start.prompt {
+    let prompt = match start.prompt.clone() {
         Some(prompt) => prompt.trim().to_string(),
         None => stdin().map_err(|_| Unanswered::Failed("the prompt is empty".into()))?,
     };
@@ -128,6 +128,7 @@ fn started(start: Start, target: &Target) -> Result<Said, Unanswered> {
     let local = target.local();
     let dir = match &start.dir {
         Some(dir) => folder(&dir.to_string_lossy(), local)?,
+        None if start.scratch => String::new(),
         None if local => folder(".", true)?,
         None => {
             return Err(Unanswered::Failed(
@@ -136,6 +137,10 @@ fn started(start: Start, target: &Target) -> Result<Said, Unanswered> {
             ));
         }
     };
+    let permissions = std::env::current_dir()
+        .map_err(|e| Failure::Run(e.to_string()))
+        .and_then(|cwd| permissions(&start, &cwd))
+        .map_err(|(Failure::Asked(text) | Failure::Run(text))| Unanswered::Failed(text))?;
     let agent = start.agent.unwrap_or(Agent::Claude).key().to_string();
     let session = start.id.unwrap_or_else(new_session);
     let told = serde_json::json!({
@@ -155,9 +160,9 @@ fn started(start: Start, target: &Target) -> Result<Said, Unanswered> {
                 resume: None,
                 name: start.name,
                 permission_mode: start.permission_mode,
-                profile: None,
-                permissions: None,
-                scratch: false,
+                profile: start.profile.map(String::from),
+                permissions,
+                scratch: start.scratch,
             })
             .await?;
             prompted(&link, &session, prompt)
@@ -210,7 +215,7 @@ fn inside(asked: Start, acting: Acting) -> i32 {
                 agent: prepared.asked.agent,
                 profile: prepared.asked.profile,
                 model: prepared.asked.model,
-                permissions: Some(prepared.asked.permissions),
+                permissions: prepared.asked.permissions,
                 name: prepared.asked.name,
                 background: prepared.asked.background,
             });
@@ -367,6 +372,10 @@ fn done(asked: Asked, target: &Target) -> Result<Said, Unanswered> {
             steered(target, session, |id| SessionRequest::Interrupt { id })
         }
         Asked::End { session } => steered(target, session, |id| SessionRequest::Stop { id }),
+        Asked::Rename { session, name } => {
+            steered(target, session, |id| SessionRequest::Rename { id, name })
+        }
+        Asked::Forget { session } => steered(target, session, |id| SessionRequest::Forget { id }),
         Asked::Resume { session, text } => {
             target.linked(|link| async move {
                 let found = session_of(&link, &session).await?;

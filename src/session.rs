@@ -16,8 +16,8 @@ use crate::delegation::Started;
 pub mod command;
 pub mod driven;
 
-pub const USAGE: &str = "usage: adroit [--env <name>] session start [--agent claude|codex|pi|opencode] [--dir <path>] [--model <model>] [--name <name>] [--permission-mode <mode>] [--id <id>] [--json] [-- <prompt>]
-       adroit session start … [--worktree [--base <rev>]] [--background] [--permissions <default|read_only> | --permissions-file <path>] [--profile <id>]   (from inside a session)
+pub const USAGE: &str = "usage: adroit [--env <name>] session start [--agent claude|codex|pi|opencode] [--dir <path> | --scratch] [--model <model>] [--profile <id>] [--permissions <default|read_only> | --permissions-file <path> | --permission-mode <mode>] [--name <name>] [--id <uuid>] [--json] [-- <prompt>]
+       adroit session start … [--worktree [--base <rev>]] [--background]   (from inside a session, without --scratch, --permission-mode or --id)
        adroit [--env <name>] session list [--dir <path>] [--ended] [--json]
        adroit [--env <name>] session show <session> [--turns <n>] [--json]
        adroit [--env <name>] session send <session> [--steer|--follow-up] [-- <prompt>]
@@ -26,6 +26,8 @@ pub const USAGE: &str = "usage: adroit [--env <name>] session start [--agent cla
        adroit [--env <name>] session events <session> [--from <seq>] [--follow] [--json]
        adroit [--env <name>] session answer <session> <ask> allow [--always] | deny [--reason <text>] | choose <n>… | text [<text>…]
        adroit [--env <name>] session interrupt|end <session>
+       adroit [--env <name>] session rename <session> <name>
+       adroit [--env <name>] session forget <session>
        adroit [--env <name>] session resume <session> [-- <prompt>]
        adroit [--env <name>] session tui|changes <session> [--json]
 A session is named by its id, its code, or a name no other session has.";
@@ -41,15 +43,17 @@ pub struct Start {
     worktree: bool,
     base: Option<String>,
     name: Option<String>,
-    permissions: AgentPermissions,
+    permissions: Option<AgentPermissions>,
     permissions_file: Option<PathBuf>,
     agent: Option<adroit_model::Agent>,
     profile: Option<adroit_model::profile::ProfileId>,
     model: Option<String>,
     /// The agent's own permission mode, in its own words.
     permission_mode: Option<String>,
-    /// The id the new session goes by, when the caller picks it.
+    /// The id the new session goes by, when the caller picks it: a v4 UUID.
     id: Option<String>,
+    /// Runs in a folder of its own under the server's scratch folder.
+    scratch: bool,
     /// Only listed, never opened in a window.
     background: bool,
     /// What was started is printed as JSON rather than its name alone.
@@ -71,11 +75,11 @@ fn parse_start(args: &[String]) -> Option<Start> {
             "--background" => asked.background = true,
             "--json" => asked.json = true,
             "--permissions" if !permissions_given => {
-                asked.permissions = match rest.next()?.as_str() {
+                asked.permissions = Some(match rest.next()?.as_str() {
                     "default" => AgentPermissions::Default,
                     "read_only" => AgentPermissions::ReadOnly,
                     _ => return None,
-                };
+                });
                 permissions_given = true;
             }
             "--permissions-file" if !permissions_given => {
@@ -94,8 +98,9 @@ fn parse_start(args: &[String]) -> Option<Start> {
             "--permission-mode" => asked.permission_mode = Some(rest.next()?.clone()),
             "--id" => {
                 let id = rest.next()?;
-                asked.id = Some(driven::is_session(id).then(|| id.clone())?);
+                asked.id = Some(driven::is_new_session(id).then(|| id.clone())?);
             }
+            "--scratch" => asked.scratch = true,
             "--" => {
                 let words: Vec<&str> = rest.by_ref().map(String::as_str).collect();
                 asked.prompt = Some(words.join(" "));
@@ -111,22 +116,15 @@ impl Start {
     /// outside one, does not take; and why.
     fn misplaced(&self, inside: bool) -> Option<String> {
         let given = match inside {
-            false => [
+            false => vec![
                 ("--worktree", self.worktree),
                 ("--background", self.background),
-                (
-                    "--permissions",
-                    self.permissions != AgentPermissions::Default,
-                ),
-                ("--permissions-file", self.permissions_file.is_some()),
-                ("--profile", self.profile.is_some()),
-            ]
-            .to_vec(),
-            true => [
+            ],
+            true => vec![
                 ("--permission-mode", self.permission_mode.is_some()),
                 ("--id", self.id.is_some()),
-            ]
-            .to_vec(),
+                ("--scratch", self.scratch),
+            ],
         };
         let (flag, _) = given.into_iter().find(|(_, given)| *given)?;
         Some(match inside {
@@ -188,6 +186,15 @@ pub enum Asked {
     End {
         session: String,
     },
+    Rename {
+        session: String,
+        name: String,
+    },
+    /// The session let go of once its driver ended: listed no longer, and its
+    /// log gone.
+    Forget {
+        session: String,
+    },
     /// Its agent started again on its conversation, and prompted when a
     /// prompt is given.
     Resume {
@@ -215,8 +222,12 @@ impl Asked {
             Asked::Send { .. } | Asked::Resume { text: Some(_), .. } => Some(
                 "a session asks another for work with the `request` tool, and tells it what it should know with the `send` tool",
             ),
-            Asked::Answer { .. } | Asked::Interrupt { .. } | Asked::End { .. } => {
-                Some("a session cannot answer, interrupt or end another")
+            Asked::Answer { .. }
+            | Asked::Interrupt { .. }
+            | Asked::End { .. }
+            | Asked::Rename { .. }
+            | Asked::Forget { .. } => {
+                Some("a session cannot answer, interrupt, end, rename or forget another")
             }
             _ => None,
         }
@@ -362,6 +373,13 @@ pub fn parse(args: &[String]) -> Result<Asked, String> {
         ["end", id] => Asked::End {
             session: session(id)?,
         },
+        ["rename", id, name] if !name.trim().is_empty() => Asked::Rename {
+            session: session(id)?,
+            name: name.to_string(),
+        },
+        ["forget", id] => Asked::Forget {
+            session: session(id)?,
+        },
         ["resume", id] => Asked::Resume {
             session: session(id)?,
             text: None,
@@ -441,6 +459,21 @@ struct Prepared {
     prompt: String,
 }
 
+/// What `asked` lets its agent do: the custom permissions in the file it
+/// names, read in `cwd`, or those it names.
+fn permissions(asked: &Start, cwd: &std::path::Path) -> Result<Option<AgentPermissions>, Failure> {
+    let Some(path) = &asked.permissions_file else {
+        return Ok(asked.permissions.clone());
+    };
+    let permissions = std::fs::read_to_string(cwd.join(path))
+        .map_err(|e| e.to_string())
+        .and_then(|text| {
+            serde_json::from_str::<CustomPermissions>(&text).map_err(|e| e.to_string())
+        })
+        .map_err(|e| Failure::Asked(format!("cannot read custom permissions: {e}")))?;
+    Ok(Some(AgentPermissions::Custom(Box::new(permissions))))
+}
+
 /// `asked`, as run in `cwd` with `input` on its standard input: its custom
 /// permissions read, its prompt taken and the folder it starts in found.
 fn prepared(
@@ -448,15 +481,7 @@ fn prepared(
     input: Option<String>,
     cwd: &std::path::Path,
 ) -> Result<Prepared, Failure> {
-    if let Some(path) = &asked.permissions_file {
-        let permissions = std::fs::read_to_string(cwd.join(path))
-            .map_err(|e| e.to_string())
-            .and_then(|text| {
-                serde_json::from_str::<CustomPermissions>(&text).map_err(|e| e.to_string())
-            })
-            .map_err(|e| Failure::Asked(format!("cannot read custom permissions: {e}")))?;
-        asked.permissions = AgentPermissions::Custom(Box::new(permissions));
-    }
+    asked.permissions = permissions(&asked, cwd)?;
     let prompt = asked
         .prompt
         .clone()
@@ -503,7 +528,7 @@ mod tests {
             Some(Start {
                 dir: Some("/src/api".into()),
                 name: Some("flaky".into()),
-                permissions: AgentPermissions::ReadOnly,
+                permissions: Some(AgentPermissions::ReadOnly),
                 prompt: Some("find why --it fails".into()),
                 ..Start::default()
             })
@@ -647,7 +672,7 @@ mod tests {
         );
         assert!(matches!(
             prepared.asked.permissions,
-            AgentPermissions::Custom(_)
+            Some(AgentPermissions::Custom(_))
         ));
 
         let empty = prepared_err(
@@ -676,13 +701,22 @@ mod tests {
             "--permission-mode",
             "acceptEdits",
             "--id",
-            "s9",
+            "0b6f9b2e-6c1a-4d7e-9f3a-2c8d5e1b7a40",
+            "--scratch",
+            "--profile",
+            "claude-work",
+            "--permissions",
+            "read_only",
             "--",
             "go",
         ]))
         .unwrap();
         assert_eq!(start.permission_mode.as_deref(), Some("acceptEdits"));
-        assert_eq!(start.id.as_deref(), Some("s9"));
+        assert_eq!(
+            start.id.as_deref(),
+            Some("0b6f9b2e-6c1a-4d7e-9f3a-2c8d5e1b7a40")
+        );
+        assert!(start.scratch);
         assert_eq!(start.misplaced(false), None);
         assert_eq!(
             start.misplaced(true),
@@ -694,7 +728,24 @@ mod tests {
             worktree.misplaced(false),
             Some("--worktree is taken only by a start one session asks for another".into())
         );
-        assert_eq!(parse_start(&args(&["--id", "a/b"])), None);
+        let background = parse_start(&args(&["--background", "--", "go"])).unwrap();
+        assert_eq!(
+            background.misplaced(false),
+            Some("--background is taken only by a start one session asks for another".into())
+        );
+        let scratch = parse_start(&args(&["--scratch", "--", "go"])).unwrap();
+        assert_eq!(
+            scratch.misplaced(true),
+            Some("--scratch is taken only by a start asked outside a session".into())
+        );
+        for id in [
+            "a/b",
+            "s9",
+            "0b6f9b2e-6c1a-1d7e-9f3a-2c8d5e1b7a40",
+            "0B6F9B2E-6C1A-4D7E-9F3A-2C8D5E1B7A40",
+        ] {
+            assert_eq!(parse_start(&args(&["--id", id])), None, "{id}");
+        }
     }
 
     fn asked(words: &[&str]) -> Result<Asked, String> {
@@ -737,6 +788,19 @@ mod tests {
             })
         );
         assert_eq!(
+            asked(&["rename", "s", "the api"]),
+            Ok(Asked::Rename {
+                session: "s".into(),
+                name: "the api".into(),
+            })
+        );
+        assert_eq!(
+            asked(&["forget", "s"]),
+            Ok(Asked::Forget {
+                session: "s".into()
+            })
+        );
+        assert_eq!(
             asked(&["list", "--json", "--json"]),
             Err("--json is given once".into())
         );
@@ -749,6 +813,9 @@ mod tests {
             &["watch", "--since", "3"],
             &["events", "s", "--from", "0"],
             &["interrupt", "a", "b"],
+            &["rename", "s"],
+            &["rename", "s", ""],
+            &["forget", "s", "x"],
             &["tui", "s", "--follow"],
             &["window"],
         ] {
@@ -836,6 +903,8 @@ mod tests {
         assert!(refused(&["send", "s", "--", "go"]));
         assert!(refused(&["answer", "s", "a1", "allow"]));
         assert!(refused(&["end", "s"]));
+        assert!(refused(&["rename", "s", "api"]));
+        assert!(refused(&["forget", "s"]));
         assert!(refused(&["resume", "s", "--", "go"]));
         assert!(!refused(&["resume", "s"]));
         assert!(!refused(&["wait", "s"]));

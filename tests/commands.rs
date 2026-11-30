@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use adroit_link::Identity;
+use adroit_model::AgentPermissions;
 use adroit_protocol::{
     Answer, Delivery, EventKind, FileDiff, Reply, SessionEvent, SessionRequest, SessionSummary,
 };
@@ -92,6 +93,9 @@ fn text(bytes: &[u8]) -> String {
 fn args(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
+
+/// A session id a caller may pick: a v4 UUID.
+const NEW_ID: &str = "0b6f9b2e-6c1a-4d7e-9f3a-2c8d5e1b7a40";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_is_run_by_the_local_server_unless_another_is_named() {
@@ -367,7 +371,7 @@ async fn another_machine_s_folder_is_named_in_full() {
     )
     .unwrap();
     let start = |dir: Option<&'static str>| {
-        let mut args = vec!["--env", "work", "session", "start", "--id", "s1"];
+        let mut args = vec!["--env", "work", "session", "start", "--id", NEW_ID];
         args.extend(["--agent", "pi"]);
         if let Some(dir) = dir {
             args.extend(["--dir", dir]);
@@ -389,7 +393,16 @@ async fn another_machine_s_folder_is_named_in_full() {
 
     let out = run(start(Some("/srv/api")), "").await;
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "s1");
+    assert_eq!(text(&out.stdout), NEW_ID);
+
+    let scratch = home.adroit(&["--env", "work", "session", "start", "--scratch", "--", "go"]);
+    let out = run(scratch, "").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let (_, start) = host.driven().remove(2);
+    assert!(
+        matches!(&start, SessionRequest::Start { dir, scratch: true, .. } if dir.is_empty()),
+        "{start:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -701,5 +714,65 @@ async fn a_session_that_ended_is_listed_only_when_asked() {
         text(&out.stdout).contains("\tstopped\t"),
         "{}",
         text(&out.stdout)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_started_under_a_profile_with_the_permissions_a_file_gives() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+    std::fs::write(
+        home.dir.path().join("p.json"),
+        r#"{"agent":"claude","permission_mode":"plan","disallowed_tools":[]}"#,
+    )
+    .unwrap();
+    let out = run(
+        home.adroit(&[
+            "session",
+            "start",
+            "--profile",
+            "claude-work",
+            "--permissions-file",
+            "p.json",
+            "--",
+            "go",
+        ]),
+        "",
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let (_, start) = host.driven().remove(0);
+    assert!(
+        matches!(
+            &start,
+            SessionRequest::Start { profile: Some(profile), permissions: Some(AgentPermissions::Custom(_)), .. }
+                if profile == "claude-work"
+        ),
+        "{start:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_renamed_and_forgotten() {
+    let home = Home::new();
+    let host = FakeHost::new(Script::default());
+    let _served = serve_local(host.clone(), &home.server()).await;
+    let out = run(home.adroit(&["session", "rename", "api", "the api"]), "").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let out = run(home.adroit(&["session", "forget", "k7f3"]), "").await;
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let driven: Vec<_> = host
+        .driven()
+        .into_iter()
+        .map(|(_, request)| request)
+        .collect();
+    assert!(
+        matches!(&driven[0], SessionRequest::Rename { name, .. } if name == "the api"),
+        "{driven:?}"
+    );
+    assert!(
+        matches!(&driven[1], SessionRequest::Forget { .. }),
+        "{driven:?}"
     );
 }

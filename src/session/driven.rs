@@ -20,6 +20,16 @@ const ANSWERS_IN: Duration = Duration::from_secs(30);
 /// asked for: until then, standing idle does not say that turn has ended.
 const TAKES_UP: Duration = Duration::from_secs(10);
 
+/// Whether `id` may name a new session: a v4 UUID, written as the server
+/// writes one, which its delegation knows the session by.
+pub fn is_new_session(id: &str) -> bool {
+    id.parse::<adroit_model::SessionId>().is_ok_and(|parsed| {
+        parsed.to_string() == id
+            && id.as_bytes()[14] == b'4'
+            && matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+    })
+}
+
 /// Whether `id` names a session's stream: not empty, and no `/` in it.
 pub fn is_session(id: &str) -> bool {
     !id.is_empty() && !id.contains('/')

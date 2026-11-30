@@ -40,11 +40,13 @@ adroit session interrupt api
 adroit session tui api                  # the command that opens it in its agent's own TUI
 adroit session end api
 adroit session resume api -- "go on"    # its agent again, on its conversation
+adroit session forget api               # once ended: listed no longer, its log gone
+adroit session start --profile claude-work --permissions read_only --scratch -- "try the idea"
+adroit session rename k7f3 scratch-idea # named by its code, as `list` shows it
 ```
 
 From inside a session, `adroit session start` asks that session's server to
-open the new one beside it, and also takes `--worktree`, `--background`,
-`--permissions` and `--profile`.
+open the new one beside it, and also takes `--worktree` and `--background`.
 
 A command that changes something is asked under an ID. One whose answer was
 lost exits with status 6 and is never asked again: check what came of it
