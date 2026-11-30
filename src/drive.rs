@@ -569,6 +569,7 @@ mod tests {
             working,
             waiting,
             last: 9,
+            ..SessionSummary::default()
         };
         assert_eq!(
             rows(&[

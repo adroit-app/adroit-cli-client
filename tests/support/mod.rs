@@ -416,6 +416,7 @@ pub fn listed_session() -> SessionSummary {
         working: false,
         waiting: true,
         last: 6,
+        ..SessionSummary::default()
     }
 }
 
